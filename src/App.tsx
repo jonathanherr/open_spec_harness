@@ -27,8 +27,17 @@ import { createDemoWorkspace, type DemoPresetId } from './lib/demoData';
 import { buildCodebaseContextForRequirement } from './lib/codeScanner';
 import { computeOrphanFunctions } from './lib/exporters';
 import { downloadOfflineCliScript } from './lib/cliGenerator';
+import {
+  clearAnalysisCache,
+  computeRequirementSpecHash,
+  computeVerificationCacheKey,
+  getAnalysisCacheCount,
+  getCachedAnalysis,
+  putCachedAnalysis,
+} from './lib/bundleCache';
 import type {
   CodebaseBundle,
+  EscalationTrace,
   LlmConfig,
   OrphanFunctionRecord,
   ParsedDoorsSpec,
@@ -42,13 +51,26 @@ const LLM_CONFIG_STORAGE_KEY = 'open-spec-harness:llm-config:v1';
 const DEFAULT_LLM_CONFIG: LlmConfig = {
   providerId: 'gemini',
   model: 'gemini-4-hydrogen',
-  thinkingLevel: 'high',
+  thinkingLevel: 'medium',
   temperature: 0.0,
   maxContextChars: 18000,
   includeGraphContext: true,
   includeReqTags: true,
   includeDeprecatedInBatch: true,
   customInstructions: '',
+  retrievalMode: 'function-slices',
+  callExpansionHops: 1,
+  batchConcurrency: 2,
+  skipCachedUnchanged: true,
+  tieredEscalationEnabled: true,
+  verificationMode: 'tiered-parallel',
+  triageModel: 'gemini-3.5-flash-lite',
+  escalationModel: 'gemini-4-neon',
+  extractorModel: 'gemini-3.5-flash-lite',
+  scoutModel: 'gemini-3.5-flash-lite',
+  adjudicatorModel: 'gemini-4-neon',
+  escalateOnDrift: true,
+  maxAgentRounds: 4,
 };
 
 function loadInitialLlmConfig(): LlmConfig {
@@ -56,10 +78,15 @@ function loadInitialLlmConfig(): LlmConfig {
     const raw = localStorage.getItem(LLM_CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_LLM_CONFIG;
     const parsed = JSON.parse(raw) as Partial<LlmConfig>;
-    return {
+    const merged: LlmConfig = {
       ...DEFAULT_LLM_CONFIG,
       ...parsed,
     };
+    if (!parsed.verificationMode) {
+      merged.verificationMode =
+        parsed.tieredEscalationEnabled === false ? 'single-shot' : 'tiered-parallel';
+    }
+    return merged;
   } catch {
     return DEFAULT_LLM_CONFIG;
   }
@@ -92,6 +119,7 @@ export default function App() {
   const [llmConfig, setLlmConfig] = useState<LlmConfig>(loadInitialLlmConfig);
 
   const [analyses, setAnalyses] = useState<Record<string, RequirementAnalysisResult>>({});
+  const [liveTraces, setLiveTraces] = useState<Record<string, EscalationTrace>>({});
   const [orphanAssessments, setOrphanAssessments] = useState<
     Record<string, OrphanFunctionRecord['phantomAssessment']>
   >({});
@@ -100,9 +128,12 @@ export default function App() {
   const [jumpTarget, setJumpTarget] = useState<CodeJumpTarget | null>(null);
 
   const [analyzingReqId, setAnalyzingReqId] = useState<string | null>(null);
-  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(
-    null
-  );
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+    cachedSkipped: number;
+  } | null>(null);
+  const [cacheCount, setCacheCount] = useState<number>(() => getAnalysisCacheCount());
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [auditingOrphans, setAuditingOrphans] = useState(false);
   const [orphanError, setOrphanError] = useState<string | null>(null);
@@ -147,10 +178,27 @@ export default function App() {
 
   const handleProviderChange = (providerId: string) => {
     const matched = providers.find((p) => p.id === providerId);
+    const fastModel =
+      providerId === 'gemini'
+        ? 'gemini-3.5-flash-lite'
+        : matched
+          ? matched.presetModels[1] || matched.defaultModel
+          : llmConfig.triageModel;
+    const strongModel =
+      providerId === 'gemini'
+        ? 'gemini-4-neon'
+        : matched
+          ? matched.defaultModel
+          : llmConfig.adjudicatorModel;
     setLlmConfig((prev) => ({
       ...prev,
       providerId,
       model: matched ? matched.defaultModel : prev.model,
+      triageModel: fastModel,
+      extractorModel: fastModel,
+      scoutModel: fastModel,
+      escalationModel: strongModel,
+      adjudicatorModel: strongModel,
     }));
     setAnalysisError(null);
   };
@@ -161,10 +209,23 @@ export default function App() {
 
   const handleResetLlmDefaults = () => {
     const preferred = providers.find((p) => p.configured) || providers[0];
+    const fastModel =
+      preferred?.id === 'gemini'
+        ? 'gemini-3.5-flash-lite'
+        : preferred?.presetModels[1] || preferred?.defaultModel || DEFAULT_LLM_CONFIG.triageModel;
+    const strongModel =
+      preferred?.id === 'gemini'
+        ? 'gemini-4-neon'
+        : preferred?.defaultModel || DEFAULT_LLM_CONFIG.adjudicatorModel;
     setLlmConfig({
       ...DEFAULT_LLM_CONFIG,
       providerId: preferred?.id || DEFAULT_LLM_CONFIG.providerId,
       model: preferred?.defaultModel || DEFAULT_LLM_CONFIG.model,
+      triageModel: fastModel,
+      extractorModel: fastModel,
+      scoutModel: fastModel,
+      escalationModel: strongModel,
+      adjudicatorModel: strongModel,
     });
   };
 
@@ -184,6 +245,7 @@ export default function App() {
     setCodebaseA(demo.codebaseA);
     setCodebaseB(demo.codebaseB);
     setAnalyses({});
+    setLiveTraces({});
     setOrphanAssessments({});
     setAnalysisError(null);
     setOrphanError(null);
@@ -194,6 +256,7 @@ export default function App() {
   const handleSpecLoaded = (newSpec: ParsedDoorsSpec) => {
     setSpec(newSpec);
     setAnalyses({});
+    setLiveTraces({});
     const firstReq = newSpec.rows.find((r) => r.kind === 'REQUIREMENT');
     if (firstReq) setSelectedReqId(firstReq.objectId);
   };
@@ -203,18 +266,540 @@ export default function App() {
     else setCodebaseB(bundle);
   };
 
-  const runRequirementAnalysis = async (reqId: string): Promise<boolean> => {
-    if (!spec) return false;
-    const row = spec.rows.find((r) => r.objectId === reqId);
-    if (!row) return false;
-
-    setAnalyzingReqId(reqId);
+  const handleImportCliBundle = (imported: {
+    spec: ParsedDoorsSpec;
+    codebaseA: CodebaseBundle | null;
+    codebaseB: CodebaseBundle | null;
+    analyses: Record<string, RequirementAnalysisResult>;
+  }) => {
+    setSpec(imported.spec);
+    setCodebaseA(imported.codebaseA);
+    setCodebaseB(imported.codebaseB);
+    setAnalyses(imported.analyses);
+    setLiveTraces({});
+    setOrphanAssessments({});
     setAnalysisError(null);
+    setOrphanError(null);
+    setCacheCount(getAnalysisCacheCount());
+    const firstReq = imported.spec.rows.find((r) => r.kind === 'REQUIREMENT');
+    if (firstReq) setSelectedReqId(firstReq.objectId);
+  };
+
+  const handleClearCache = () => {
+    clearAnalysisCache();
+    setCacheCount(0);
+  };
+
+  const postAnalyzeWithBackoff = async (body: Record<string, unknown>, maxRetries = 2) => {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const response = await fetch('/api/analyze-requirement', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const rawText = await response.text();
+      const isHtml = /^\s*(?:<!doctype|<html)/i.test(rawText);
+
+      let payload: any = null;
+      if (!isHtml && rawText.trim()) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (response.ok && payload && typeof payload === 'object' && !isHtml) {
+        return payload as RequirementAnalysisResult;
+      }
+
+      const retryable = response.status === 429 || response.status >= 500 || isHtml;
+      if (!retryable || attempt >= maxRetries) {
+        if (isHtml) {
+          throw new Error(
+            `Gateway timeout or temporary upstream error (HTTP ${response.status}). Try switching to gemini-3.5-flash-lite or lowering Thinking Level in LLM Config.`
+          );
+        }
+        throw new Error(payload?.error || `Server returned HTTP ${response.status}`);
+      }
+
+      const retryAfter = Number.parseInt(response.headers.get('Retry-After') || '', 10);
+      const delayMs =
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 12000)
+          : Math.min(1200 * 2 ** attempt + Math.round(Math.random() * 450), 8000);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    throw new Error('Exhausted retry attempts.');
+  };
+
+  const serializeWorkspaceForAgent = (bundle: CodebaseBundle | null) => {
+    if (!bundle) return null;
+    const MAX_WORKSPACE_CHARS = 1_800_000;
+    const graphFiles = new Set(
+      (bundle.graph?.nodes || []).map((n) => n.file).filter((f): f is string => Boolean(f))
+    );
+    const orderedPaths = Object.keys(bundle.files).sort((a, b) => {
+      const aPri = (graphFiles.has(a) ? 2 : 0) + (bundle.files[a].reqTags.length > 0 ? 1 : 0);
+      const bPri = (graphFiles.has(b) ? 2 : 0) + (bundle.files[b].reqTags.length > 0 ? 1 : 0);
+      return bPri - aPri || a.localeCompare(b);
+    });
+
+    const files: Record<string, string> = {};
+    let totalChars = 0;
+    for (const fp of orderedPaths) {
+      const content = bundle.files[fp].content;
+      if (totalChars + content.length > MAX_WORKSPACE_CHARS && Object.keys(files).length > 0) {
+        break;
+      }
+      files[fp] = content;
+      totalChars += content.length;
+    }
+
+    return {
+      label: bundle.label,
+      files,
+      nodes: (bundle.graph?.nodes || []).slice(0, 1500).map((n) => ({
+        id: n.id,
+        label: n.label,
+        kind: n.kind,
+        file: n.file,
+        lineStart: n.lineStart,
+        lineEnd: n.lineEnd,
+        signature: n.signature,
+      })),
+      edges: (bundle.graph?.edges || []).slice(0, 3500).map((e) => ({
+        src: e.src,
+        tgt: e.tgt,
+        relation: e.relation,
+        confidence: e.confidence,
+      })),
+    };
+  };
+
+  const streamTieredAnalysis = async (
+    reqId: string,
+    body: Record<string, unknown>
+  ): Promise<RequirementAnalysisResult> => {
+    const mode = llmConfig.verificationMode === 'strict-parallel' ? 'strict-parallel' : 'tiered-parallel';
+    const maxRounds = llmConfig.maxAgentRounds || 4;
+    const defaultLanes: EscalationTrace['parallelAgents'] = {
+      agentA: {
+        agentId: 'agentA',
+        label: 'Codebase A Agent',
+        scope: 'Blinded to B · Tools A',
+        status: 'pending',
+        model: llmConfig.extractorModel || llmConfig.triageModel,
+        roundsUsed: 0,
+        maxRounds,
+        toolSteps: [],
+      },
+      agentB: {
+        agentId: 'agentB',
+        label: 'Codebase B Agent',
+        scope: 'Blinded to A · Tools B',
+        status: 'pending',
+        model: llmConfig.extractorModel || llmConfig.triageModel,
+        roundsUsed: 0,
+        maxRounds,
+        toolSteps: [],
+      },
+      scout: {
+        agentId: 'scout',
+        label: 'Graph & Tag Scout',
+        scope: 'Graphs A/B · @req & Phantom',
+        status: 'pending',
+        model: llmConfig.scoutModel || llmConfig.triageModel,
+        roundsUsed: 0,
+        maxRounds: Math.min(2, maxRounds),
+        toolSteps: [],
+      },
+      adjudicator: {
+        agentId: 'adjudicator',
+        label: 'Adjudicator',
+        scope: 'Blinded Contract Diff',
+        status: 'pending',
+        model: llmConfig.adjudicatorModel || llmConfig.escalationModel,
+        roundsUsed: 0,
+        maxRounds: 1,
+        toolSteps: [],
+      },
+    };
+
+    const initialTrace: EscalationTrace = {
+      enabled: true,
+      mode,
+      stage: mode === 'strict-parallel' ? 'parallel_fanout' : 'tier1',
+      tier1: {
+        status: mode === 'strict-parallel' ? 'skipped' : 'running',
+        model: llmConfig.triageModel || llmConfig.model,
+      },
+      escalated: mode === 'strict-parallel',
+      escalationReasons:
+        mode === 'strict-parallel'
+          ? ['Strict Blinded Parallel Mode — immediate 3-way specialist fan-out']
+          : [],
+      parallelAgents: defaultLanes,
+      tier2: {
+        status: 'pending',
+        model: llmConfig.adjudicatorModel || llmConfig.escalationModel || llmConfig.model,
+        roundsUsed: 0,
+        maxRounds,
+        toolSteps: [],
+      },
+    };
+    setLiveTraces((prev) => ({ ...prev, [reqId]: initialTrace }));
+
+    const response = await fetch('/api/analyze-requirement-tiered', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!response.ok || !contentType.includes('text/event-stream')) {
+      const rawText = await response.text();
+      const isHtml = /^\s*(?:<!doctype|<html)/i.test(rawText);
+      if (isHtml) {
+        throw new Error(
+          `Gateway timeout or temporary upstream error (HTTP ${response.status}). Retry or use gemini-3.5-flash-lite in LLM Config.`
+        );
+      }
+      try {
+        const parsed = JSON.parse(rawText);
+        throw new Error(parsed?.error || `Server returned HTTP ${response.status}`);
+      } catch (e: any) {
+        if (e?.message && !e.message.includes('JSON')) throw e;
+        throw new Error(`Server returned HTTP ${response.status}`);
+      }
+    }
+
+    if (!response.body) {
+      throw new Error('Streaming response body unavailable in this browser.');
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResult: RequirementAnalysisResult | null = null;
+
+    const applySseEvent = (ev: any) => {
+      if (!ev || typeof ev !== 'object') return;
+      if (ev.type === 'error') {
+        throw new Error(ev.error || 'Tiered semantic drift verification failed.');
+      }
+      if (ev.type === 'final' && ev.result) {
+        finalResult = ev.result as RequirementAnalysisResult;
+        return;
+      }
+
+      setLiveTraces((prev) => {
+        const cur = prev[reqId] || initialTrace;
+        const curLanes = cur.parallelAgents || defaultLanes;
+
+        if (ev.type === 'tier1_start') {
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              mode: ev.mode || cur.mode,
+              stage: 'tier1',
+              tier1: {
+                ...cur.tier1,
+                status: 'running',
+                provider: ev.provider,
+                model: ev.model || cur.tier1.model,
+              },
+            },
+          };
+        }
+
+        if (ev.type === 'tier1_complete') {
+          const skippedLanes = !ev.escalated
+            ? {
+                agentA: { ...curLanes.agentA, status: 'skipped' as const },
+                agentB: { ...curLanes.agentB, status: 'skipped' as const },
+                scout: { ...curLanes.scout, status: 'skipped' as const },
+                adjudicator: { ...curLanes.adjudicator, status: 'skipped' as const },
+              }
+            : curLanes;
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              stage: ev.escalated ? 'parallel_fanout' : 'complete',
+              tier1: {
+                status: 'done',
+                provider: ev.provider,
+                model: ev.model || cur.tier1.model,
+                durationMs: ev.durationMs,
+                specVsA: ev.specVsA,
+                specVsB: ev.specVsB,
+                aVsB: ev.aVsB,
+                confidenceA: ev.confidenceA,
+                confidenceB: ev.confidenceB,
+                findingsCount: ev.findingsCount,
+              },
+              escalated: Boolean(ev.escalated),
+              escalationReasons: Array.isArray(ev.escalationReasons) ? ev.escalationReasons : [],
+              parallelAgents: skippedLanes,
+              tier2: cur.tier2
+                ? {
+                    ...cur.tier2,
+                    status: ev.escalated ? 'running' : 'skipped',
+                  }
+                : undefined,
+            },
+          };
+        }
+
+        if (ev.type === 'parallel_fanout_start') {
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              mode: ev.mode || cur.mode,
+              stage: 'parallel_fanout',
+              escalated: true,
+              escalationReasons: Array.isArray(ev.escalationReasons)
+                ? ev.escalationReasons
+                : cur.escalationReasons,
+              parallelAgents: ev.lanes ? ev.lanes : curLanes,
+              tier2: cur.tier2 ? { ...cur.tier2, status: 'running' } : undefined,
+            },
+          };
+        }
+
+        if (ev.type === 'agent_start' && ev.agentId) {
+          const id = ev.agentId as 'agentA' | 'agentB' | 'scout' | 'adjudicator';
+          const lane = curLanes[id];
+          if (!lane) return prev;
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              stage: id === 'adjudicator' ? 'adjudicating' : 'parallel_fanout',
+              parallelAgents: {
+                ...curLanes,
+                [id]: {
+                  ...lane,
+                  status: 'running',
+                  provider: ev.provider || lane.provider,
+                  model: ev.model || lane.model,
+                  maxRounds: ev.maxRounds ?? lane.maxRounds,
+                },
+              },
+            },
+          };
+        }
+
+        if (ev.type === 'agent_tool_call' && ev.agentId) {
+          const id = ev.agentId as 'agentA' | 'agentB' | 'scout' | 'adjudicator';
+          const lane = curLanes[id];
+          if (!lane) return prev;
+          const nextStep = {
+            stepIndex: ev.stepIndex,
+            round: ev.round,
+            agentId: id,
+            toolName: ev.toolName,
+            codebase: ev.codebase,
+            args: ev.args || {},
+            status: 'running' as const,
+          };
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              parallelAgents: {
+                ...curLanes,
+                [id]: {
+                  ...lane,
+                  roundsUsed: Math.max(lane.roundsUsed, ev.round || 1),
+                  toolSteps: [...lane.toolSteps, nextStep],
+                },
+              },
+              tier2: cur.tier2
+                ? {
+                    ...cur.tier2,
+                    toolSteps: [...cur.tier2.toolSteps, nextStep],
+                  }
+                : undefined,
+            },
+          };
+        }
+
+        if (ev.type === 'agent_tool_result' && ev.agentId) {
+          const id = ev.agentId as 'agentA' | 'agentB' | 'scout' | 'adjudicator';
+          const lane = curLanes[id];
+          if (!lane) return prev;
+          const patchStep = (s: any) =>
+            s.stepIndex === ev.stepIndex
+              ? {
+                  ...s,
+                  status: 'done' as const,
+                  summary: ev.summary,
+                  preview: ev.preview,
+                  durationMs: ev.durationMs,
+                  jumpTarget: ev.jumpTarget,
+                }
+              : s;
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              parallelAgents: {
+                ...curLanes,
+                [id]: {
+                  ...lane,
+                  toolSteps: lane.toolSteps.map(patchStep),
+                },
+              },
+              tier2: cur.tier2
+                ? {
+                    ...cur.tier2,
+                    toolSteps: cur.tier2.toolSteps.map(patchStep),
+                  }
+                : undefined,
+            },
+          };
+        }
+
+        if (ev.type === 'agent_complete' && ev.agentId) {
+          const id = ev.agentId as 'agentA' | 'agentB' | 'scout' | 'adjudicator';
+          const lane = curLanes[id];
+          if (!lane) return prev;
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              stage: id === 'adjudicator' ? 'complete' : cur.stage,
+              parallelAgents: {
+                ...curLanes,
+                [id]: {
+                  ...lane,
+                  status: ev.status || 'done',
+                  provider: ev.provider || lane.provider,
+                  model: ev.model || lane.model,
+                  durationMs: ev.durationMs,
+                  roundsUsed: ev.roundsUsed ?? lane.roundsUsed,
+                  summary: ev.summary || lane.summary,
+                },
+              },
+            },
+          };
+        }
+
+        if (ev.type === 'agent_error' && ev.agentId) {
+          const id = ev.agentId as 'agentA' | 'agentB' | 'scout' | 'adjudicator';
+          const lane = curLanes[id];
+          if (!lane) return prev;
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              parallelAgents: {
+                ...curLanes,
+                [id]: {
+                  ...lane,
+                  status: 'error',
+                  durationMs: ev.durationMs,
+                  error: ev.error,
+                  summary: ev.error,
+                },
+              },
+            },
+          };
+        }
+
+        if (ev.type === 'tier2_complete' && cur.tier2) {
+          return {
+            ...prev,
+            [reqId]: {
+              ...cur,
+              stage: 'complete',
+              tier2: {
+                ...cur.tier2,
+                status: 'done',
+                provider: ev.provider,
+                model: ev.model || cur.tier2.model,
+                durationMs: ev.durationMs,
+                roundsUsed: ev.roundsUsed ?? cur.tier2.roundsUsed,
+                verdictChanged: Boolean(ev.verdictChanged),
+              },
+            },
+          };
+        }
+
+        return prev;
+      });
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          const dataLines = frame
+            .split(/\r?\n/)
+            .filter((ln) => ln.startsWith('data:'))
+            .map((ln) => ln.slice(5).trim());
+          if (dataLines.length === 0) continue;
+          const jsonStr = dataLines.join('\n');
+          let parsed: any;
+          try {
+            parsed = JSON.parse(jsonStr);
+          } catch {
+            continue;
+          }
+          applySseEvent(parsed);
+        }
+      }
+      if (done) break;
+    }
+
+    if (buffer.trim()) {
+      const dataLines = buffer
+        .split(/\r?\n/)
+        .filter((ln) => ln.startsWith('data:'))
+        .map((ln) => ln.slice(5).trim());
+      if (dataLines.length > 0) {
+        try {
+          applySseEvent(JSON.parse(dataLines.join('\n')));
+        } catch {
+          // ignore trailing partial frame
+        }
+      }
+    }
+
+    if (!finalResult) {
+      throw new Error('Tiered analysis stream ended before returning a final verdict.');
+    }
+    return finalResult;
+  };
+
+  const runRequirementAnalysis = async (
+    reqId: string,
+    options: { force?: boolean; manageSingleIndicator?: boolean } = {}
+  ): Promise<{ ok: boolean; cached: boolean }> => {
+    if (!spec) return { ok: false, cached: false };
+    const row = spec.rows.find((r) => r.objectId === reqId);
+    if (!row) return { ok: false, cached: false };
+
+    const manageIndicator = options.manageSingleIndicator ?? true;
+    if (manageIndicator) {
+      setAnalyzingReqId(reqId);
+      setAnalysisError(null);
+    }
 
     try {
       const ctxOptions = {
         includeGraphContext: llmConfig.includeGraphContext,
         includeReqTags: llmConfig.includeReqTags,
+        sectionPath: row.sectionPath,
+        retrievalMode: llmConfig.retrievalMode,
+        callExpansionHops: llmConfig.callExpansionHops,
       };
       const ctxA = codebaseA
         ? buildCodebaseContextForRequirement(
@@ -235,47 +820,111 @@ export default function App() {
           )
         : null;
 
-      const response = await fetch('/api/analyze-requirement', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          providerId: llmConfig.providerId,
-          model: llmConfig.model,
-          thinkingLevel: llmConfig.thinkingLevel,
-          temperature: llmConfig.temperature,
-          customInstructions: llmConfig.customInstructions,
-          requirement: {
-            objectId: row.objectId,
-            kind: row.kind,
-            status: row.status,
-            sectionPath: row.sectionPath,
-            text: row.text,
-            clauses: row.clauses,
-          },
-          codebaseA: ctxA,
-          codebaseB: ctxB,
-        }),
+      const specHash = computeRequirementSpecHash(row);
+      const codeAHash = ctxA?.contextHash || 'none';
+      const codeBHash = ctxB?.contextHash || 'none';
+      const cacheKey = computeVerificationCacheKey({
+        specHash,
+        codeAHash,
+        codeBHash,
+        config: llmConfig,
       });
 
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload?.error || `Server returned HTTP ${response.status}`);
+      // Instant incremental hash cache hit when requirement & sliced code are unchanged
+      if (!options.force && llmConfig.skipCachedUnchanged) {
+        const cached = getCachedAnalysis(cacheKey);
+        if (cached) {
+          setAnalyses((prev) => ({
+            ...prev,
+            [row.objectId]: { ...cached, cachedHit: true },
+          }));
+          return { ok: true, cached: true };
+        }
       }
 
+      const basePayload = {
+        providerId: llmConfig.providerId,
+        model: llmConfig.model,
+        thinkingLevel: llmConfig.thinkingLevel,
+        temperature: llmConfig.temperature,
+        customInstructions: llmConfig.customInstructions,
+        requirement: {
+          objectId: row.objectId,
+          kind: row.kind,
+          status: row.status,
+          sectionPath: row.sectionPath,
+          text: row.text,
+          clauses: row.clauses,
+        },
+        codebaseA: ctxA
+          ? {
+              label: ctxA.label,
+              reqTagMatches: ctxA.reqTagMatches,
+              graphSummary: ctxA.graphSummary,
+              filesPayload: ctxA.filesPayload,
+            }
+          : null,
+        codebaseB: ctxB
+          ? {
+              label: ctxB.label,
+              reqTagMatches: ctxB.reqTagMatches,
+              graphSummary: ctxB.graphSummary,
+              filesPayload: ctxB.filesPayload,
+            }
+          : null,
+      };
+
+      const effectiveMode =
+        llmConfig.verificationMode ||
+        (llmConfig.tieredEscalationEnabled ? 'tiered-parallel' : 'single-shot');
+
+      const payload =
+        effectiveMode !== 'single-shot'
+          ? await streamTieredAnalysis(row.objectId, {
+              ...basePayload,
+              verificationMode: effectiveMode,
+              triageModel: llmConfig.triageModel,
+              extractorModel: llmConfig.extractorModel,
+              scoutModel: llmConfig.scoutModel,
+              adjudicatorModel: llmConfig.adjudicatorModel,
+              escalationModel: llmConfig.adjudicatorModel || llmConfig.escalationModel,
+              escalateOnDrift: llmConfig.escalateOnDrift,
+              maxAgentRounds: llmConfig.maxAgentRounds,
+              workspaceA: serializeWorkspaceForAgent(codebaseA),
+              workspaceB: serializeWorkspaceForAgent(codebaseB),
+            })
+          : await postAnalyzeWithBackoff(basePayload);
+
+      const enriched: RequirementAnalysisResult = {
+        ...payload,
+        cacheKey,
+        specHash,
+        codeAHash,
+        codeBHash,
+        cachedHit: false,
+      };
+      putCachedAnalysis(cacheKey, enriched);
+      setCacheCount(getAnalysisCacheCount());
       setAnalyses((prev) => ({
         ...prev,
-        [row.objectId]: payload as RequirementAnalysisResult,
+        [row.objectId]: enriched,
       }));
-      return true;
+      return { ok: true, cached: false };
     } catch (err: any) {
       setAnalysisError(err?.message || 'Failed to execute semantic drift verification.');
-      return false;
+      return { ok: false, cached: false };
     } finally {
-      setAnalyzingReqId(null);
+      setLiveTraces((prev) => {
+        if (!prev[reqId]) return prev;
+        const next = { ...prev };
+        delete next[reqId];
+        return next;
+      });
+      if (manageIndicator) setAnalyzingReqId(null);
     }
   };
 
-  const handleAnalyzeAll = async () => {
+  const handleAnalyzeAll = async (force = false) => {
     if (!spec) return;
     const targets = spec.rows.filter(
       (r) =>
@@ -286,16 +935,37 @@ export default function App() {
 
     cancelBatchRef.current = false;
     setAnalysisError(null);
+    setBatchProgress({ current: 0, total: targets.length, cachedSkipped: 0 });
 
-    for (let i = 0; i < targets.length; i++) {
-      if (cancelBatchRef.current) break;
-      const row = targets[i];
-      setSelectedReqId(row.objectId);
-      setBatchProgress({ current: i + 1, total: targets.length });
-      const ok = await runRequirementAnalysis(row.objectId);
-      if (!ok) break;
-    }
+    const concurrency = Math.max(1, Math.min(4, llmConfig.batchConcurrency || 2));
+    let nextIdx = 0;
+    let completed = 0;
+    let cachedSkipped = 0;
 
+    const worker = async () => {
+      while (!cancelBatchRef.current) {
+        const idx = nextIdx++;
+        if (idx >= targets.length) break;
+        const row = targets[idx];
+        setAnalyzingReqId(row.objectId);
+        const res = await runRequirementAnalysis(row.objectId, {
+          force,
+          manageSingleIndicator: false,
+        });
+        completed += 1;
+        if (res.cached) cachedSkipped += 1;
+        setBatchProgress({ current: completed, total: targets.length, cachedSkipped });
+        if (!res.ok) {
+          cancelBatchRef.current = true;
+          break;
+        }
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(concurrency, targets.length) }, () => worker());
+    await Promise.all(workers);
+
+    setAnalyzingReqId(null);
     setBatchProgress(null);
   };
 
@@ -352,8 +1022,22 @@ export default function App() {
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
+      const rawText = await response.text();
+      const isHtml = /^\s*(?:<!doctype|<html)/i.test(rawText);
+      let data: any = null;
+      if (!isHtml && rawText.trim()) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = null;
+        }
+      }
+      if (!response.ok || isHtml || !data) {
+        if (isHtml) {
+          throw new Error(
+            `Gateway timeout or temporary upstream error (HTTP ${response.status}). Please retry or switch to gemini-3.5-flash-lite in LLM Config.`
+          );
+        }
         throw new Error(data?.error || `Server returned HTTP ${response.status}`);
       }
 
@@ -643,6 +1327,7 @@ export default function App() {
               codebaseB={codebaseB}
               onSpecLoaded={handleSpecLoaded}
               onCodebaseUpdated={handleCodebaseUpdated}
+              onImportCliBundle={handleImportCliBundle}
               onLoadDemo={handleLoadDemo}
               onNavigate={setActiveTab}
             />
@@ -651,8 +1336,12 @@ export default function App() {
           {activeTab === 'spec' && (
             <SpecExplorerView
               spec={spec}
+              codebaseA={codebaseA}
+              codebaseB={codebaseB}
+              analyses={analyses}
               onLoadDemo={() => handleLoadDemo('mqtt')}
               onInspectRequirementInAnalyzer={handleInspectReq}
+              onJumpToCode={handleJumpToCode}
             />
           )}
 
@@ -672,6 +1361,7 @@ export default function App() {
               codebaseA={codebaseA}
               codebaseB={codebaseB}
               analyses={analyses}
+              liveTraces={liveTraces}
               selectedReqId={selectedReqId}
               onSelectReqId={setSelectedReqId}
               analyzingReqId={analyzingReqId}
@@ -679,11 +1369,12 @@ export default function App() {
               analysisError={analysisError}
               providers={providers}
               llmConfig={llmConfig}
+              cacheCount={cacheCount}
               onProviderChange={handleProviderChange}
               onModelChange={handleModelChange}
               onOpenLlmConfig={() => setLlmDrawerOpen(true)}
-              onAnalyzeSingle={runRequirementAnalysis}
-              onAnalyzeAll={handleAnalyzeAll}
+              onAnalyzeSingle={(reqId, force) => runRequirementAnalysis(reqId, { force })}
+              onAnalyzeAll={(force) => handleAnalyzeAll(force)}
               onCancelBatch={() => {
                 cancelBatchRef.current = true;
               }}
@@ -719,6 +1410,8 @@ export default function App() {
         onClose={() => setLlmDrawerOpen(false)}
         providers={providers}
         config={llmConfig}
+        cacheCount={cacheCount}
+        onClearCache={handleClearCache}
         onConfigChange={setLlmConfig}
         onResetDefaults={handleResetLlmDefaults}
         onRefreshProviders={fetchProviders}

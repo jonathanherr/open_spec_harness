@@ -131,6 +131,20 @@ export interface SourceFile {
   reqTags: ReqTagMatch[];
 }
 
+export interface CandidateFunctionSlice {
+  codebase: 'A' | 'B';
+  nodeId: string;
+  symbol: string;
+  file: string;
+  lineStart: number;
+  lineEnd: number;
+  score: number;
+  matchReason: 'REQ_TAG' | 'LEXICAL' | 'CALL_NEIGHBOR';
+  hopDepth: number;
+  matchedTerms: string[];
+  sliceHash: string;
+}
+
 export interface CodebaseBundle {
   id: 'A' | 'B';
   label: string;
@@ -138,6 +152,8 @@ export interface CodebaseBundle {
   graph: DirectionSafeGraphIndex | null;
   graphFileName: string | null;
   allReqTags: ReqTagMatch[];
+  sourceMode?: 'full-upload' | 'cli-bundle';
+  totalRepoFiles?: number;
 }
 
 export type DriftCategory =
@@ -180,6 +196,76 @@ export interface DriftFinding {
   anchors: CodeAnchor[];
 }
 
+export type AgentRoleId = 'agentA' | 'agentB' | 'scout' | 'adjudicator';
+
+export type VerificationMode = 'single-shot' | 'tiered-parallel' | 'strict-parallel';
+
+export interface AgentToolStep {
+  stepIndex: number;
+  round: number;
+  agentId?: AgentRoleId;
+  toolName: 'search_symbols' | 'get_graph_neighborhood' | 'read_code_slice' | 'list_codebase_files';
+  codebase?: 'A' | 'B';
+  args: Record<string, unknown>;
+  status: 'running' | 'done' | 'error';
+  summary?: string;
+  preview?: string;
+  durationMs?: number;
+  jumpTarget?: {
+    codebase: 'A' | 'B';
+    file: string;
+    lineStart: number;
+    lineEnd?: number;
+    symbol?: string;
+  };
+}
+
+export interface ParallelAgentLaneTrace {
+  agentId: AgentRoleId;
+  label: string;
+  scope: string;
+  status: 'pending' | 'running' | 'done' | 'error' | 'skipped';
+  provider?: string;
+  model: string;
+  durationMs?: number;
+  roundsUsed: number;
+  maxRounds: number;
+  summary?: string;
+  error?: string;
+  toolSteps: AgentToolStep[];
+}
+
+export interface EscalationTrace {
+  enabled: boolean;
+  mode?: VerificationMode;
+  stage: 'tier1' | 'escalated_tier2' | 'parallel_fanout' | 'adjudicating' | 'complete' | 'error';
+  tier1: {
+    status: 'pending' | 'running' | 'done' | 'skipped';
+    provider?: string;
+    model: string;
+    durationMs?: number;
+    specVsA?: AlignmentStatus;
+    specVsB?: AlignmentStatus;
+    aVsB?: AlignmentStatus;
+    confidenceA?: 'HIGH' | 'MEDIUM' | 'LOW';
+    confidenceB?: 'HIGH' | 'MEDIUM' | 'LOW';
+    findingsCount?: number;
+  };
+  escalated: boolean;
+  escalationReasons: string[];
+  parallelAgents?: Record<AgentRoleId, ParallelAgentLaneTrace>;
+  tier2?: {
+    status: 'pending' | 'running' | 'done' | 'skipped';
+    provider?: string;
+    model: string;
+    durationMs?: number;
+    roundsUsed: number;
+    maxRounds: number;
+    verdictChanged?: boolean;
+    toolSteps: AgentToolStep[];
+  };
+}
+
 export interface RequirementAnalysisResult {
   reqId: string;
   sectionPath: string;
@@ -195,6 +281,12 @@ export interface RequirementAnalysisResult {
   findings: DriftFinding[];
   traceTagIssues: string[];
   recommendedAction: string;
+  cacheKey?: string;
+  specHash?: string;
+  codeAHash?: string;
+  codeBHash?: string;
+  cachedHit?: boolean;
+  escalationTrace?: EscalationTrace;
 }
 
 export interface ProviderInfo {
@@ -222,6 +314,38 @@ export interface LlmConfig {
   includeReqTags: boolean;
   includeDeprecatedInBatch: boolean;
   customInstructions: string;
+  retrievalMode: 'function-slices' | 'whole-files';
+  callExpansionHops: 1 | 2;
+  batchConcurrency: number;
+  skipCachedUnchanged: boolean;
+  tieredEscalationEnabled: boolean;
+  verificationMode: VerificationMode;
+  triageModel: string;
+  escalationModel: string;
+  extractorModel: string;
+  scoutModel: string;
+  adjudicatorModel: string;
+  escalateOnDrift: boolean;
+  maxAgentRounds: number;
+}
+
+export interface CliCandidateBundleCodebase {
+  label: string;
+  graphFileName?: string | null;
+  graph?: unknown | null;
+  files: Record<string, string>;
+  totalRepoFiles?: number;
+  retainedFiles?: number;
+}
+
+export interface CliCandidateBundle {
+  schemaVersion: 'osh-bundle-v1';
+  generatedAt: string;
+  generator?: string;
+  spec: ParsedDoorsSpec;
+  codebaseA?: CliCandidateBundleCodebase | null;
+  codebaseB?: CliCandidateBundleCodebase | null;
+  analyses?: Record<string, RequirementAnalysisResult>;
 }
 
 export interface OrphanFunctionRecord {

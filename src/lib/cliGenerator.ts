@@ -1,34 +1,43 @@
 /**
  * Generates a self-contained, executable Python (>= 3.9) CLI tool (`osh_cli.py`)
- * that runs all deterministic Open Spec Harness engines offline:
+ * that runs all deterministic Open Spec Harness engines offline and scales to very large repos:
  *   1. DOORS .xlsx/.csv parsing, section hierarchy reconstruction, row classification,
  *      decimal-safe compound "shall" splitting, and identical 64-bit FNV-1a row hashing.
  *   2. Direction-safe Graphify graph.json indexing (_src -> _tgt into adjOut / adjIn),
  *      god nodes, shortest directed path, and upstream/downstream impact queries.
  *   3. Recursive source directory scanning for @req tags + symbol attribution +
  *      deterministic TRACE_TAG_DRIFT & orphan function detection.
- *   4. Offline deterministic_traceability.json and deterministic_report.md generation.
+ *   4. Disk-backed BM25/IDF Graphify function-slice retrieval + 1-2 hop call expansion
+ *      into compact `osh-bundle-v1` JSON bundles for large repositories (`build-bundle`).
+ *   5. Headless bounded-concurrency batch verification (`verify`) with hash-based incremental
+ *      caching, crash-safe JSONL checkpoints, and exponential backoff on 429/5xx rate limits.
  */
 export function generateOfflineCliSource(): string {
   return `#!/usr/bin/env python3
 """
-Open Spec Harness — Offline Deterministic CLI (osh_cli.py)
+Open Spec Harness — Offline Deterministic & Large-Repo CLI (osh_cli.py)
 
-Runs all deterministic verification steps completely offline (no LLM/network calls):
-  - DOORS .xlsx/.csv parsing, section hierarchy reconstruction & atomic "shall" splitting
-  - Direction-safe Graphify graph.json indexing (adjOut / adjIn from _src -> _tgt)
-  - Source tree @req tag scanning, enclosing symbol attribution & TRACE_TAG_DRIFT detection
-  - Orphan function identification & offline JSON / Markdown report generation
+Capabilities:
+  - parse-doors   : DOORS .xlsx/.csv parsing, section hierarchy & atomic "shall" splitting
+  - inspect-graph : Direction-safe Graphify graph.json analyzer (adjOut / adjIn from _src -> _tgt)
+  - scan-tags     : Source tree @req scanning, symbol attribution & TRACE_TAG_DRIFT detection
+  - audit         : Full offline deterministic audit (JSON + Markdown, zero LLM calls)
+  - build-bundle  : Disk-backed BM25 function-slice indexer + 1-2 hop Graphify subgraph extractor
+                    that compresses huge repos into a compact osh-bundle-v1 JSON for the Web UI or CI
+  - verify        : Bounded-concurrency batch runner with FNV-1a hash caching, resumable JSONL
+                    checkpoints, and exponential rate-limit backoff (calls /api/analyze-requirement)
 
 Prerequisites:
-  Python >= 3.9
-  pip install openpyxl   (only required when reading DOORS .xlsx workbooks; .csv & graph.json work with stdlib)
+  Python >= 3.9  (zero third-party dependencies for CSV, graph.json, tags, bundles, and batch verify)
+  pip install openpyxl   (only required when reading DOORS .xlsx workbooks)
 
 Usage:
   python3 osh_cli.py parse-doors <doors.xlsx> [--out spec.json]
   python3 osh_cli.py inspect-graph <graph.json> [--node <id>] [--from <id> --to <id>] [--impact <id>]
   python3 osh_cli.py scan-tags <src_dir> [--doors <doors.xlsx>] [--graph <graph.json>]
   python3 osh_cli.py audit --doors <doors.xlsx> --srcA <dirA> [--graphA <graphA.json>] [--srcB <dirB>] [--graphB <graphB.json>] [--outDir ./osh-out]
+  python3 osh_cli.py build-bundle --doors <doors.xlsx> --srcA <dirA> [--graphA <graphA.json>] [--srcB <dirB>] [--graphB <graphB.json>] [--out osh_candidate_bundle.json]
+  python3 osh_cli.py verify --bundle osh_candidate_bundle.json --endpoint http://localhost:3000/api/analyze-requirement --concurrency 3 --checkpoint ./osh-out/checkpoint.jsonl --outDir ./osh-out
 """
 
 from __future__ import annotations
@@ -36,13 +45,20 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
+import random
 import re
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # 1. Deterministic 64-bit FNV-1a Hash & Compound "shall" Splitter
@@ -617,13 +633,585 @@ def audit_codebase_deterministic(
 
 
 # ---------------------------------------------------------------------------
-# 5. CLI Entrypoint
+# 5. Disk-Backed BM25 Function-Slice Retrieval & Compact Bundle Builder
+# ---------------------------------------------------------------------------
+
+STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "into", "upon",
+    "shall", "must", "should", "will", "have", "has", "been", "were",
+    "when", "where", "which", "while", "only", "each", "than", "then",
+    "also", "such", "more", "less", "within", "after", "before", "between",
+    "under", "over", "without", "does", "not", "are", "its", "any", "all",
+    "both", "can", "may", "use", "using", "used", "value", "values", "data",
+    "state", "system", "server", "client", "function", "method", "class",
+    "return", "returns", "true", "false", "null", "void", "const", "public",
+    "private", "static", "int", "bool", "string", "double", "float",
+}
+
+
+def tokenize_identifier_text(text: str) -> List[str]:
+    if not text:
+        return []
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\\1 \\2", text)
+    expanded = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\\1 \\2", expanded).lower()
+    out: List[str] = []
+    for tok in re.split(r"[^a-z0-9]+", expanded):
+        if len(tok) < 3 or tok in STOPWORDS or tok.isdigit():
+            continue
+        out.append(tok)
+    return out
+
+
+def _resolve_disk_file(src_root: Path, rel_files: List[str], target: Optional[str]) -> Optional[str]:
+    if not target:
+        return None
+    clean = target.replace("\\\\", "/").lstrip("./")
+    if (src_root / clean).is_file():
+        return clean
+    for rf in rel_files:
+        if rf == clean or rf.endswith("/" + clean) or clean.endswith("/" + rf) or rf.endswith(clean):
+            return rf
+    return None
+
+
+def _read_lines_cached(src_root: Path, rel_path: str, cache: Dict[str, List[str]]) -> List[str]:
+    if rel_path not in cache:
+        try:
+            cache[rel_path] = (src_root / rel_path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[rel_path] = []
+    return cache[rel_path]
+
+
+def _compact_file_preserving_line_numbers(lines: List[str], kept_spans: List[Tuple[int, int]], full_threshold: int = 450) -> str:
+    """For small files, retain verbatim. For large files, keep only relevant slices while preserving 1-indexed line numbers."""
+    if len(lines) <= full_threshold or not kept_spans:
+        return "\\n".join(lines)
+    keep_mask = [False] * len(lines)
+    # Keep top 12 lines (package/imports/headers) + every matched function span (+/- 5 lines)
+    for i in range(min(12, len(lines))):
+        keep_mask[i] = True
+    for s, e in kept_spans:
+        lo = max(0, s - 6)
+        hi = min(len(lines), e + 5)
+        for i in range(lo, hi):
+            keep_mask[i] = True
+
+    out: List[str] = []
+    in_gap = False
+    for idx, ln in enumerate(lines):
+        if keep_mask[idx]:
+            in_gap = False
+            out.append(ln)
+        else:
+            if not in_gap:
+                out.append("// ... [osh_cli compacted untouched lines to reduce bundle size] ...")
+                in_gap = True
+            else:
+                out.append("")
+    return "\\n".join(out)
+
+
+def index_codebase_for_bundle(
+    spec: Dict[str, Any],
+    src_dir: str,
+    graph_path: Optional[str],
+    label: str,
+    top_k: int = 5,
+    max_nodes_per_req: int = 12,
+    hops: int = 1,
+    max_context_chars: int = 18000,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    """Disk-backed BM25/IDF function-slice retriever + 1-2 hop directed call expansion."""
+    src_root = Path(src_dir).resolve()
+    all_files = walk_source_files(src_root)
+    rel_files = [str(f.relative_to(src_root)).replace("\\\\", "/") for f in all_files]
+    graph = build_direction_safe_graph_index(graph_path) if graph_path else None
+    scanned = scan_directory_tags(src_dir, graph)
+    line_cache: Dict[str, List[str]] = {}
+
+    # Pre-index @req tags by uppercase req ID
+    tags_by_req: Dict[str, List[Dict[str, Any]]] = {}
+    for t in scanned["tags"]:
+        tags_by_req.setdefault(t["reqId"].upper(), []).append(t)
+
+    # Pre-tokenize Graphify nodes & compute IDF across the repository
+    node_tokens: Dict[str, Tuple[Set[str], Set[str], Set[str], Optional[str]]] = {}
+    df: Dict[str, int] = {}
+    if graph:
+        for node in graph["nodes"]:
+            id_toks = set(tokenize_identifier_text(f"{node['id']} {node['label']} {node.get('signature') or ''}"))
+            rel_path = _resolve_disk_file(src_root, rel_files, node.get("file"))
+            path_toks = set(tokenize_identifier_text(rel_path or node.get("file") or ""))
+            body_toks: Set[str] = set()
+            if rel_path and node.get("lineStart"):
+                flines = _read_lines_cached(src_root, rel_path, line_cache)
+                ls = max(1, int(node["lineStart"]) - 2)
+                le = min(len(flines), int(node.get("lineEnd") or (ls + 30)) + 2)
+                body_toks = set(tokenize_identifier_text("\\n".join(flines[ls - 1 : le])))
+            node_tokens[node["id"]] = (id_toks, path_toks, body_toks, rel_path)
+            for tok in (id_toks | path_toks | body_toks):
+                df[tok] = df.get(tok, 0) + 1
+
+    total_docs = max(1, len(graph["nodes"])) if graph else 1
+    retained_spans_by_file: Dict[str, List[Tuple[int, int]]] = {}
+    retained_node_ids: Set[str] = set()
+    req_contexts: Dict[str, Dict[str, Any]] = {}
+
+    # Also retain files containing @req tags so TRACE_TAG_DRIFT is always visible
+    for t in scanned["tags"]:
+        retained_spans_by_file.setdefault(t["file"], []).append((t["line"], t["line"] + 15))
+        if t.get("symbolId"):
+            retained_node_ids.add(t["symbolId"])
+
+    verifiable_rows = [r for r in spec["rows"] if r["kind"] in ("REQUIREMENT", "DEPRECATED")]
+    conf_weight = {"EXTRACTED": 1.0, "INFERRED": 0.65, "AMBIGUOUS": 0.35}
+
+    for row in verifiable_rows:
+        req_id = row["objectId"]
+        upper_id = req_id.upper()
+        req_toks = list(dict.fromkeys(tokenize_identifier_text(f"{row.get('sectionPath', '')} {row.get('text', '')}")))
+        tagged_ids = {t["symbolId"] for t in tags_by_req.get(upper_id, []) if t.get("symbolId")}
+
+        candidates: List[Dict[str, Any]] = []
+        if graph and graph["nodes"]:
+            scored: List[Tuple[float, str, Dict[str, Any], str, List[str]]] = []
+            for node in graph["nodes"]:
+                id_toks, path_toks, body_toks, _ = node_tokens[node["id"]]
+                score = 100.0 if node["id"] in tagged_ids else 0.0
+                matched_terms: List[str] = []
+                for tok in req_toks:
+                    doc_freq = df.get(tok, 0)
+                    if doc_freq == 0:
+                        continue
+                    idf = math.log(1.0 + (total_docs - doc_freq + 0.5) / (doc_freq + 0.5)) + 0.6
+                    hit = False
+                    if tok in id_toks:
+                        score += 6.0 * idf
+                        hit = True
+                    if tok in path_toks:
+                        score += 2.5 * idf
+                        hit = True
+                    if tok in body_toks:
+                        score += 1.8 * idf
+                        hit = True
+                    if hit:
+                        matched_terms.append(tok)
+                if node["id"] in tagged_ids or score >= 3.5:
+                    reason = "REQ_TAG" if node["id"] in tagged_ids else "LEXICAL"
+                    scored.append((round(score, 2), node["id"], node, reason, matched_terms[:8]))
+
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            seeds = scored[:top_k]
+
+            selected: Dict[str, Dict[str, Any]] = {}
+            q: deque[Tuple[str, int, float]] = deque()
+            for sc, nid, node, reason, terms in seeds:
+                selected[nid] = {"node": node, "score": sc, "reason": reason, "hop": 0, "terms": terms}
+                q.append((nid, 0, sc))
+
+            while q and len(selected) < max_nodes_per_req:
+                curr_id, depth, pscore = q.popleft()
+                if depth >= hops:
+                    continue
+                nbs: List[Tuple[float, str]] = []
+                for e in graph["adjOut"].get(curr_id, []):
+                    nbs.append((conf_weight.get(e["confidence"], 0.5) * 1.0, e["tgt"]))
+                for e in graph["adjIn"].get(curr_id, []):
+                    nbs.append((conf_weight.get(e["confidence"], 0.5) * 0.75, e["src"]))
+                nbs.sort(key=lambda x: -x[0])
+                for w, nb_id in nbs:
+                    if len(selected) >= max_nodes_per_req:
+                        break
+                    if nb_id in selected or nb_id not in graph["nodesById"]:
+                        continue
+                    decayed = round(pscore * 0.35 * w, 2)
+                    selected[nb_id] = {
+                        "node": graph["nodesById"][nb_id],
+                        "score": decayed,
+                        "reason": "CALL_NEIGHBOR",
+                        "hop": depth + 1,
+                        "terms": [],
+                    }
+                    q.append((nb_id, depth + 1, decayed))
+
+            for item in sorted(selected.values(), key=lambda x: (x["hop"], -x["score"], x["node"]["id"])):
+                nd = item["node"]
+                rel_path = node_tokens[nd["id"]][3] or (nd.get("file") or "unknown")
+                ls = int(nd.get("lineStart") or 1)
+                le = int(nd.get("lineEnd") or (ls + 30))
+                retained_node_ids.add(nd["id"])
+                if rel_path in rel_files:
+                    retained_spans_by_file.setdefault(rel_path, []).append((ls, le))
+                candidates.append({
+                    "nodeId": nd["id"],
+                    "symbol": nd["label"],
+                    "file": rel_path,
+                    "lineStart": ls,
+                    "lineEnd": le,
+                    "score": item["score"],
+                    "matchReason": item["reason"],
+                    "hopDepth": item["hop"],
+                    "matchedTerms": item["terms"],
+                })
+
+        # Build compact per-requirement filesPayload + graphSummary + contextHash for verify command
+        files_payload: List[Dict[str, str]] = []
+        used_chars = 0
+        spans_by_file: Dict[str, List[Tuple[int, int, str, float]]] = {}
+        for c in candidates:
+            if c["file"] in rel_files:
+                spans_by_file.setdefault(c["file"], []).append((c["lineStart"], c["lineEnd"], c["symbol"], c["score"]))
+
+        ordered_files = sorted(
+            spans_by_file.items(),
+            key=lambda kv: (-max(x[3] for x in kv[1]), kv[0]),
+        )
+        for rf, sp_list in ordered_files:
+            flines = _read_lines_cached(src_root, rf, line_cache)
+            if not flines:
+                continue
+            sp_sorted = sorted(sp_list, key=lambda x: x[0])
+            merged: List[List[Any]] = []
+            for s, e, sym, _ in sp_sorted:
+                lo = max(1, s - 3)
+                hi = min(len(flines), max(s, e) + 3)
+                if merged and lo <= merged[-1][1] + 4:
+                    merged[-1][1] = max(merged[-1][1], hi)
+                    merged[-1][2].append(sym)
+                else:
+                    merged.append([lo, hi, [sym]])
+            if len(flines) <= 140:
+                rendered = "\\n".join(f"{i + 1:4d} | {ln}" for i, ln in enumerate(flines))
+            else:
+                chunks = []
+                for lo, hi, syms in merged:
+                    body = "\\n".join(f"{lo + idx:4d} | {ln}" for idx, ln in enumerate(flines[lo - 1 : hi]))
+                    uniq_syms = ", ".join(dict.fromkeys(syms))
+                    chunks.append(f"// --- Function slice: {uniq_syms} (lines {lo}-{hi}) ---\\n{body}")
+                rendered = "\\n\\n".join(chunks)
+            if used_chars + len(rendered) > max_context_chars and files_payload:
+                break
+            files_payload.append({"path": rf, "numberedContent": rendered})
+            used_chars += len(rendered)
+
+        if graph and candidates:
+            g_lines = []
+            for c in candidates:
+                nd = graph["nodesById"].get(c["nodeId"])
+                if not nd:
+                    continue
+                outs = ", ".join(f"{e['relation']}({e['confidence']})->{e['tgt']}" for e in graph["adjOut"].get(nd["id"], [])[:10])
+                ins = ", ".join(f"{e['src']}->{e['relation']}" for e in graph["adjIn"].get(nd["id"], [])[:6])
+                g_lines.append(
+                    f"- {nd['id']} [{nd['kind']}] ({c['file']}:{c['lineStart']}-{c['lineEnd']}) OUT: {outs or 'none'} | IN: {ins or 'none'}"
+                )
+            graph_summary = "\\n".join(g_lines)
+        else:
+            graph_summary = "No matching Graphify nodes."
+
+        sel_file_set = {f["path"] for f in files_payload}
+        rel_tags = [t for t in scanned["tags"] if t["reqId"].upper() == upper_id or t["file"] in sel_file_set]
+        fp_input = "||".join([
+            label,
+            "|".join(f"{f['path']}:{compute_deterministic_hash(f['numberedContent'])}" for f in files_payload),
+            compute_deterministic_hash(graph_summary),
+            "|".join(f"{t['reqId']}@{t['file']}:{t['line']}" for t in rel_tags),
+        ])
+        req_contexts[req_id] = {
+            "label": label,
+            "reqTagMatches": rel_tags,
+            "graphSummary": graph_summary,
+            "filesPayload": files_payload,
+            "candidates": candidates,
+            "contextHash": compute_deterministic_hash(fp_input),
+        }
+
+    # Build compacted source map and pruned subgraph JSON for browser-safe bundle import
+    compacted_files: Dict[str, str] = {}
+    for rf, spans in retained_spans_by_file.items():
+        flines = _read_lines_cached(src_root, rf, line_cache)
+        if flines:
+            compacted_files[rf] = _compact_file_preserving_line_numbers(flines, spans)
+
+    pruned_graph = None
+    if graph:
+        kept_nodes = [
+            {
+                "id": nd["id"],
+                "label": nd["label"],
+                "kind": nd["kind"],
+                "file": node_tokens[nd["id"]][3] or nd.get("file"),
+                "line_start": nd.get("lineStart"),
+                "line_end": nd.get("lineEnd"),
+                "signature": nd.get("signature"),
+            }
+            for nd in graph["nodes"]
+            if nd["id"] in retained_node_ids or len(graph["nodes"]) <= 120
+        ]
+        kept_id_set = {n["id"] for n in kept_nodes}
+        kept_links = [
+            {
+                "_src": e["src"],
+                "_tgt": e["tgt"],
+                "relation": e["relation"],
+                "confidence": e["confidence"],
+                "source_file": e.get("sourceFile"),
+                "source_line": e.get("sourceLine"),
+            }
+            for e in graph["edges"]
+            if e["src"] in kept_id_set and e["tgt"] in kept_id_set
+        ]
+        pruned_graph = {
+            "directed": graph["declaredDirectedFlag"],
+            "nodes": kept_nodes,
+            "links": kept_links,
+        }
+
+    bundle_codebase = {
+        "label": label,
+        "graphFileName": Path(graph_path).name if graph_path else None,
+        "graph": pruned_graph,
+        "files": compacted_files,
+        "totalRepoFiles": len(rel_files),
+        "retainedFiles": len(compacted_files),
+    }
+    return bundle_codebase, req_contexts
+
+
+# ---------------------------------------------------------------------------
+# 6. Headless Bounded-Concurrency Verifier with Resumable Checkpoints
+# ---------------------------------------------------------------------------
+
+def _post_json_with_backoff(
+    url: str,
+    payload: Dict[str, Any],
+    max_retries: int = 4,
+    timeout_sec: int = 120,
+) -> Dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            body = ""
+            try:
+                body = err.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            retryable = err.code in (429, 500, 502, 503, 504)
+            if not retryable or attempt >= max_retries:
+                raise RuntimeError(f"HTTP {err.code} from {url}: {body or err.reason}") from err
+            retry_after = err.headers.get("Retry-After") if err.headers else None
+            delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (2.0 ** attempt) + random.uniform(0.2, 0.9)
+            time.sleep(min(delay, 30.0))
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            if attempt >= max_retries:
+                raise RuntimeError(f"Network error calling {url}: {err}") from err
+            time.sleep(min((2.0 ** attempt) + random.uniform(0.2, 0.9), 20.0))
+
+    raise RuntimeError("Exhausted retry attempts.")
+
+
+def _compute_req_spec_hash(row: Dict[str, Any]) -> str:
+    clause_hashes = "|".join(c.get("rowHash", "") for c in row.get("clauses", []))
+    return compute_deterministic_hash(f"{row['objectId']}|{row['kind']}|{row['rowHash']}|{clause_hashes}")
+
+
+def _compute_cache_key(
+    spec_hash: str,
+    code_a_hash: str,
+    code_b_hash: str,
+    provider_id: str,
+    model: str,
+    thinking_level: str,
+    temperature: float,
+    custom_instructions: str,
+) -> str:
+    cfg_sig = "|".join([
+        provider_id,
+        model,
+        thinking_level,
+        str(temperature),
+        compute_deterministic_hash(custom_instructions.strip()),
+    ])
+    return compute_deterministic_hash(f"{spec_hash}||{code_a_hash}||{code_b_hash}||{cfg_sig}")
+
+
+def run_batch_verify(args: argparse.Namespace) -> None:
+    bundle_path = Path(args.bundle)
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    if bundle.get("schemaVersion") != "osh-bundle-v1":
+        raise SystemExit("Error: --bundle must be an osh-bundle-v1 JSON file from 'build-bundle'.")
+
+    spec = bundle["spec"]
+    req_ctxs_a = bundle.get("requirementContextsA") or {}
+    req_ctxs_b = bundle.get("requirementContextsB") or {}
+
+    out_dir = Path(args.outDir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = Path(args.checkpoint) if args.checkpoint else (out_dir / "checkpoint.jsonl")
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Load existing crash-safe checkpoint cache keyed by cacheKey
+    cached_by_key: Dict[str, Dict[str, Any]] = {}
+    if checkpoint_path.exists() and not args.force:
+        for line in checkpoint_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if rec.get("cacheKey") and rec.get("result"):
+                    cached_by_key[rec["cacheKey"]] = rec["result"]
+            except json.JSONDecodeError:
+                continue
+
+    targets = [
+        r for r in spec["rows"]
+        if r["kind"] == "REQUIREMENT" or (args.include_deprecated and r["kind"] == "DEPRECATED")
+    ]
+    if not targets:
+        print("No verifiable requirements found in bundle.")
+        return
+
+    analyses: Dict[str, Dict[str, Any]] = {}
+    pending_jobs: List[Tuple[Dict[str, Any], str, str, str, str, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = []
+
+    for row in targets:
+        req_id = row["objectId"]
+        ctx_a = req_ctxs_a.get(req_id)
+        ctx_b = req_ctxs_b.get(req_id)
+        spec_hash = _compute_req_spec_hash(row)
+        code_a_hash = ctx_a.get("contextHash", "none") if ctx_a else "none"
+        code_b_hash = ctx_b.get("contextHash", "none") if ctx_b else "none"
+        cache_key = _compute_cache_key(
+            spec_hash, code_a_hash, code_b_hash,
+            args.provider, args.model, args.thinking_level,
+            args.temperature, args.custom_instructions or "",
+        )
+        if not args.force and cache_key in cached_by_key:
+            hit = dict(cached_by_key[cache_key])
+            hit["cachedHit"] = True
+            analyses[req_id] = hit
+        else:
+            pending_jobs.append((row, spec_hash, code_a_hash, code_b_hash, cache_key, ctx_a, ctx_b))
+
+    print(
+        f"Batch verify: {len(targets)} total requirements | {len(analyses)} cached hits (skipped) | "
+        f"{len(pending_jobs)} to analyze (concurrency={args.concurrency})"
+    )
+
+    write_lock = threading.Lock()
+    completed = 0
+    errors: List[str] = []
+
+    def _run_one(job: Tuple[Dict[str, Any], str, str, str, str, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]) -> None:
+        nonlocal completed
+        row, spec_hash, code_a_hash, code_b_hash, cache_key, ctx_a, ctx_b = job
+        req_id = row["objectId"]
+        payload = {
+            "providerId": args.provider,
+            "model": args.model,
+            "thinkingLevel": args.thinking_level,
+            "temperature": args.temperature,
+            "customInstructions": args.custom_instructions or "",
+            "requirement": {
+                "objectId": req_id,
+                "kind": row["kind"],
+                "status": row.get("status", ""),
+                "sectionPath": row.get("sectionPath", ""),
+                "text": row.get("text", ""),
+                "clauses": row.get("clauses", []),
+            },
+            "codebaseA": {
+                "label": ctx_a["label"],
+                "reqTagMatches": ctx_a.get("reqTagMatches", []),
+                "graphSummary": ctx_a.get("graphSummary", ""),
+                "filesPayload": ctx_a.get("filesPayload", []),
+            } if ctx_a else None,
+            "codebaseB": {
+                "label": ctx_b["label"],
+                "reqTagMatches": ctx_b.get("reqTagMatches", []),
+                "graphSummary": ctx_b.get("graphSummary", ""),
+                "filesPayload": ctx_b.get("filesPayload", []),
+            } if ctx_b else None,
+        }
+        try:
+            result = _post_json_with_backoff(args.endpoint, payload, max_retries=args.max_retries)
+            result["cacheKey"] = cache_key
+            result["specHash"] = spec_hash
+            result["codeAHash"] = code_a_hash
+            result["codeBHash"] = code_b_hash
+            result["cachedHit"] = False
+            with write_lock:
+                analyses[req_id] = result
+                with checkpoint_path.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"cacheKey": cache_key, "reqId": req_id, "result": result}) + "\\n")
+                completed += 1
+                print(
+                    f"  [{completed}/{len(pending_jobs)}] {req_id} -> "
+                    f"SpecVsA={result.get('specVsA')} SpecVsB={result.get('specVsB')} AvsB={result.get('aVsB')} "
+                    f"({len(result.get('findings', []))} findings)"
+                )
+        except Exception as exc:
+            with write_lock:
+                errors.append(f"{req_id}: {exc}")
+                print(f"  [ERROR] {req_id}: {exc}", file=sys.stderr)
+
+    if pending_jobs:
+        with ThreadPoolExecutor(max_workers=max(1, min(8, args.concurrency))) as pool:
+            futs = [pool.submit(_run_one, j) for j in pending_jobs]
+            for fut in as_completed(futs):
+                fut.result()
+
+    # Emit enriched verified_bundle.json (droppable directly into the Web UI) + traceability_matrix.json + drift_report.md
+    verified_bundle = dict(bundle)
+    verified_bundle["analyses"] = analyses
+    verified_bundle["verifiedAt"] = datetime.now(timezone.utc).isoformat()
+    (out_dir / "verified_bundle.json").write_text(json.dumps(verified_bundle, indent=2), encoding="utf-8")
+    (out_dir / "traceability_matrix.json").write_text(
+        json.dumps({"generatedAt": datetime.now(timezone.utc).isoformat(), "spec": spec["fileName"], "analyses": analyses}, indent=2),
+        encoding="utf-8",
+    )
+
+    md = [
+        "# Open Spec Harness — Batch Verification Drift Report",
+        "",
+        f"- **Spec**: \`{spec['fileName']}\`",
+        f"- **Provider / Model**: \`{args.provider}\` / \`{args.model}\`",
+        f"- **Verified**: {len(analyses)} / {len(targets)} ({len(errors)} errors)",
+        "",
+        "| Req ID | Spec vs A | Spec vs B | A vs B | Findings |",
+        "| --- | --- | --- | --- | ---: |",
+    ]
+    for r in targets:
+        res = analyses.get(r["objectId"])
+        if res:
+            md.append(
+                f"| \`{r['objectId']}\` | {res.get('specVsA', '—')} | {res.get('specVsB', '—')} | "
+                f"{res.get('aVsB', '—')} | {len(res.get('findings', []))} |"
+            )
+        else:
+            md.append(f"| \`{r['objectId']}\` | PENDING | PENDING | PENDING | 0 |")
+    (out_dir / "drift_report.md").write_text("\\n".join(md) + "\\n", encoding="utf-8")
+    print(f"Done. Outputs written to {out_dir} (verified_bundle.json, traceability_matrix.json, drift_report.md)")
+    if errors:
+        raise SystemExit(f"Completed with {len(errors)} requirement error(s). Re-run the same command to resume from checkpoint.")
+
+
+# ---------------------------------------------------------------------------
+# 7. CLI Entrypoint
 # ---------------------------------------------------------------------------
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="osh_cli.py",
-        description="Open Spec Harness — Offline Deterministic Verification CLI",
+        description="Open Spec Harness — Offline Deterministic & Large-Repo CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -650,6 +1238,41 @@ def main() -> None:
     p_audit.add_argument("--srcB", help="Optional Codebase B source directory")
     p_audit.add_argument("--graphB", help="Optional Codebase B graphify-out/graph.json")
     p_audit.add_argument("--outDir", default="./osh-out", help="Output directory for JSON & Markdown reports")
+
+    p_bundle = sub.add_parser(
+        "build-bundle",
+        help="Index large repos on disk via BM25 function-slice retrieval + 1-2 hop Graphify expansion into a compact osh-bundle-v1 JSON",
+    )
+    p_bundle.add_argument("--doors", required=True, help="Path to DOORS .xlsx or .csv export")
+    p_bundle.add_argument("--srcA", required=True, help="Path to Codebase A root directory")
+    p_bundle.add_argument("--graphA", help="Path to Codebase A graphify-out/graph.json")
+    p_bundle.add_argument("--labelA", default="Codebase A", help="Display label for Codebase A")
+    p_bundle.add_argument("--srcB", help="Path to Codebase B root directory")
+    p_bundle.add_argument("--graphB", help="Path to Codebase B graphify-out/graph.json")
+    p_bundle.add_argument("--labelB", default="Codebase B", help="Display label for Codebase B")
+    p_bundle.add_argument("--top-k", type=int, default=5, help="Top seed functions retrieved per requirement (default: 5)")
+    p_bundle.add_argument("--max-nodes", type=int, default=12, help="Max Graphify nodes per requirement after call expansion (default: 12)")
+    p_bundle.add_argument("--hops", type=int, choices=[1, 2], default=1, help="Directed call-graph expansion depth (1 or 2)")
+    p_bundle.add_argument("--max-context-chars", type=int, default=18000, help="Max source chars packed per codebase per requirement")
+    p_bundle.add_argument("--out", default="./osh_candidate_bundle.json", help="Output osh-bundle-v1 JSON file")
+
+    p_verify = sub.add_parser(
+        "verify",
+        help="Run bounded-concurrency 3-way verification on a bundle with hash caching, resumable checkpoints & rate-limit backoff",
+    )
+    p_verify.add_argument("--bundle", required=True, help="Path to osh_candidate_bundle.json from build-bundle")
+    p_verify.add_argument("--endpoint", default="http://localhost:3000/api/analyze-requirement", help="Open Spec Harness analysis API URL")
+    p_verify.add_argument("--provider", default="gemini", help="Provider ID (gemini, openai, openrouter, groq, deepseek, custom-openai)")
+    p_verify.add_argument("--model", default="gemini-4-hydrogen", help="Model identifier")
+    p_verify.add_argument("--thinking-level", default="high", choices=["low", "medium", "high"])
+    p_verify.add_argument("--temperature", type=float, default=0.0)
+    p_verify.add_argument("--custom-instructions", default="")
+    p_verify.add_argument("--concurrency", type=int, default=3, help="Max concurrent requests (1-8, default: 3)")
+    p_verify.add_argument("--max-retries", type=int, default=4, help="Max retries on 429/5xx with exponential backoff")
+    p_verify.add_argument("--checkpoint", help="Resumable JSONL checkpoint path (default: <outDir>/checkpoint.jsonl)")
+    p_verify.add_argument("--include-deprecated", action="store_true", help="Also verify DEPRECATED DOORS rows")
+    p_verify.add_argument("--force", action="store_true", help="Ignore cached checkpoint hits and re-verify all requirements")
+    p_verify.add_argument("--outDir", default="./osh-out", help="Output directory for verified_bundle.json & reports")
 
     args = parser.parse_args()
 
@@ -759,6 +1382,47 @@ def main() -> None:
         md_path = out_dir / "deterministic_report.md"
         md_path.write_text("\\n".join(md_lines) + "\\n", encoding="utf-8")
         print(f"Offline audit complete.\\n  JSON: {json_path}\\n  Report: {md_path}")
+        return
+
+    if args.command == "build-bundle":
+        spec = parse_doors_workbook(args.doors)
+        cb_a, ctx_a = index_codebase_for_bundle(
+            spec, args.srcA, args.graphA, args.labelA,
+            top_k=args.top_k, max_nodes_per_req=args.max_nodes,
+            hops=args.hops, max_context_chars=args.max_context_chars,
+        )
+        cb_b, ctx_b = (
+            index_codebase_for_bundle(
+                spec, args.srcB, args.graphB, args.labelB,
+                top_k=args.top_k, max_nodes_per_req=args.max_nodes,
+                hops=args.hops, max_context_chars=args.max_context_chars,
+            )
+            if args.srcB
+            else (None, {})
+        )
+        bundle = {
+            "schemaVersion": "osh-bundle-v1",
+            "generatedAt": datetime.now(timezone.utc).isoformat(),
+            "generator": "osh_cli.py",
+            "spec": spec,
+            "codebaseA": cb_a,
+            "codebaseB": cb_b,
+            "requirementContextsA": ctx_a,
+            "requirementContextsB": ctx_b,
+        }
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        print(
+            f"Built compact candidate bundle: {out_path}\\n"
+            f"  Codebase A: retained {cb_a['retainedFiles']}/{cb_a['totalRepoFiles']} files\\n"
+            + (f"  Codebase B: retained {cb_b['retainedFiles']}/{cb_b['totalRepoFiles']} files\\n" if cb_b else "")
+            + "  Import this file in the Open Spec Harness Web UI (Inputs -> Import CLI Bundle) or run: python3 osh_cli.py verify --bundle ..."
+        )
+        return
+
+    if args.command == "verify":
+        run_batch_verify(args)
 
 
 if __name__ == "__main__":

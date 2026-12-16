@@ -10,15 +10,18 @@ import {
   AlertCircle,
   Check,
   Terminal,
+  Package,
 } from 'lucide-react';
 import { buildDoorsWorkbookBlob, parseDoorsWorkbookFile } from '../lib/doorsParser';
 import { buildDirectionSafeGraphIndex } from '../lib/graphifyLoader';
 import { buildCodebaseBundle } from '../lib/codeScanner';
+import { parseCliCandidateBundleJson } from '../lib/bundleCache';
 import { downloadOfflineCliScript } from '../lib/cliGenerator';
 import type { DemoPresetId } from '../lib/demoData';
 import type {
   CodebaseBundle,
   ParsedDoorsSpec,
+  RequirementAnalysisResult,
   WorkspaceTab,
 } from '../types/harness';
 
@@ -28,6 +31,12 @@ interface InputsPanelProps {
   codebaseB: CodebaseBundle | null;
   onSpecLoaded: (spec: ParsedDoorsSpec) => void;
   onCodebaseUpdated: (id: 'A' | 'B', bundle: CodebaseBundle) => void;
+  onImportCliBundle: (imported: {
+    spec: ParsedDoorsSpec;
+    codebaseA: CodebaseBundle | null;
+    codebaseB: CodebaseBundle | null;
+    analyses: Record<string, RequirementAnalysisResult>;
+  }) => void;
   onLoadDemo: (preset?: DemoPresetId) => void;
   onNavigate: (tab: WorkspaceTab) => void;
 }
@@ -63,10 +72,12 @@ export const InputsPanel: React.FC<InputsPanelProps> = ({
   codebaseB,
   onSpecLoaded,
   onCodebaseUpdated,
+  onImportCliBundle,
   onLoadDemo,
   onNavigate,
 }) => {
   const [error, setError] = useState<string | null>(null);
+  const [bundleNotice, setBundleNotice] = useState<string | null>(null);
   const [dragTarget, setDragTarget] = useState<string | null>(null);
 
   const doorsInputRef = useRef<HTMLInputElement>(null);
@@ -74,6 +85,31 @@ export const InputsPanel: React.FC<InputsPanelProps> = ({
   const graphAInputRef = useRef<HTMLInputElement>(null);
   const codeBInputRef = useRef<HTMLInputElement>(null);
   const graphBInputRef = useRef<HTMLInputElement>(null);
+  const cliBundleInputRef = useRef<HTMLInputElement>(null);
+
+  const handleCliBundleFile = async (file: File) => {
+    setError(null);
+    setBundleNotice(null);
+    try {
+      const text = await file.text();
+      const imported = parseCliCandidateBundleJson(text);
+      onImportCliBundle(imported);
+      const { meta } = imported;
+      const parts = [
+        `Loaded ${file.name} (${imported.spec.counts.requirements} reqs)`,
+        `Codebase A: ${meta.retainedFilesA}/${meta.totalRepoFilesA} repo files retained`,
+      ];
+      if (imported.codebaseB) {
+        parts.push(`Codebase B: ${meta.retainedFilesB}/${meta.totalRepoFilesB} repo files retained`);
+      }
+      if (meta.preverifiedCount > 0) {
+        parts.push(`${meta.preverifiedCount} pre-verified analyses hydrated`);
+      }
+      setBundleNotice(parts.join(' · '));
+    } catch (err: any) {
+      setError(`CLI bundle import error: ${err?.message || 'Unable to parse osh-bundle-v1 JSON.'}`);
+    }
+  };
 
   const handleDoorsFile = async (file: File) => {
     setError(null);
@@ -292,7 +328,14 @@ export const InputsPanel: React.FC<InputsPanelProps> = ({
         <div className="pt-4 border-t border-slate-100 grid grid-cols-3 gap-2 text-xs">
           <div>
             <p className="text-slate-500">Files</p>
-            <p className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">{fileCount}</p>
+            <p className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+              {fileCount}
+              {bundle?.sourceMode === 'cli-bundle' &&
+                bundle.totalRepoFiles &&
+                bundle.totalRepoFiles > fileCount && (
+                  <span className="text-slate-400 font-normal">/{bundle.totalRepoFiles}</span>
+                )}
+            </p>
           </div>
           <div>
             <p className="text-slate-500">Graph Nodes</p>
@@ -466,6 +509,66 @@ export const InputsPanel: React.FC<InputsPanelProps> = ({
 
         {/* Column 3: Codebase B */}
         {renderCodebaseColumn('B', codebaseB, codeBInputRef, graphBInputRef)}
+      </div>
+
+      {/* Large-Repository CLI Candidate Bundle Import */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragTarget('cli-bundle');
+        }}
+        onDragLeave={() => setDragTarget(null)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragTarget(null);
+          if (e.dataTransfer.files?.[0]) {
+            handleCliBundleFile(e.dataTransfer.files[0]);
+          }
+        }}
+        className={`bg-white border rounded-lg p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-colors ${
+          dragTarget === 'cli-bundle' ? 'border-blue-600 bg-blue-50/40' : 'border-slate-200'
+        }`}
+      >
+        <input
+          ref={cliBundleInputRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files?.[0]) handleCliBundleFile(e.target.files[0]);
+            e.target.value = '';
+          }}
+        />
+        <div className="flex items-start gap-3 min-w-0">
+          <Package className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+          <div className="space-y-1 min-w-0">
+            <h3 className="text-sm font-semibold text-slate-900">
+              Large Codebase? Import a Compact CLI Bundle (<span className="font-mono">osh-bundle-v1</span>)
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Run <span className="font-mono">python3 osh_cli.py build-bundle</span> (or{' '}
+              <span className="font-mono">verify</span>) locally on disk to index thousands of files
+              via BM25 function-slice retrieval + 1-hop Graphify expansion, then drop the resulting{' '}
+              <span className="font-mono">osh_candidate_bundle.json</span> or{' '}
+              <span className="font-mono">verified_bundle.json</span> here without loading full repos
+              into browser memory.
+            </p>
+            {bundleNotice && (
+              <p className="text-xs font-medium text-emerald-700 pt-0.5">{bundleNotice}</p>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => cliBundleInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Import CLI Bundle (.json)
+          </button>
+        </div>
       </div>
 
       {/* Next-Step Workflow Strip */}

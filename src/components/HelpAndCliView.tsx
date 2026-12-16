@@ -65,8 +65,18 @@ const CLI_EXAMPLES = [
   },
   {
     id: 'audit',
-    title: '4. Run full offline deterministic audit (DOORS + Codebase A + Codebase B)',
+    title: '4. Run offline deterministic audit (DOORS + Codebase A + Codebase B)',
     cmd: 'python3 osh_cli.py audit --doors doors_oasis_mqtt_v311_srs.xlsx --srcA ./codebase-a --graphA ./codebase-a/graphify-out/graph.json --srcB ./codebase-b --graphB ./codebase-b/graphify-out/graph.json --outDir ./osh-out',
+  },
+  {
+    id: 'bundle',
+    title: '5. Large repos: Build compact BM25 function-slice bundle on disk (osh-bundle-v1)',
+    cmd: 'python3 osh_cli.py build-bundle --doors doors_spec.xlsx --srcA ./large-repo-a --graphA ./large-repo-a/graphify-out/graph.json --srcB ./large-repo-b --graphB ./large-repo-b/graphify-out/graph.json --hops 1 --out osh_candidate_bundle.json',
+  },
+  {
+    id: 'verify',
+    title: '6. Large repos: Headless bounded batch verify with resumable checkpoints & hash cache',
+    cmd: 'python3 osh_cli.py verify --bundle osh_candidate_bundle.json --endpoint http://localhost:3000/api/analyze-requirement --provider gemini --model gemini-4-hydrogen --concurrency 3 --checkpoint ./osh-out/checkpoint.jsonl --outDir ./osh-out',
   },
 ];
 
@@ -251,11 +261,14 @@ export const HelpAndCliView: React.FC = () => {
             <Terminal className="w-4 h-4 text-slate-600 shrink-0" />
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Offline Deterministic CLI (<span className="font-mono">osh_cli.py</span>)
+                Offline Deterministic &amp; Large-Repo CLI (<span className="font-mono">osh_cli.py</span>)
               </h3>
               <p className="text-xs text-slate-500">
-                Single-file Python 3 (&gt;= 3.9) script. Runs Graphify, CSV DOORS, and source tag scans with
-                zero third-party dependencies; add <span className="font-mono">openpyxl</span> for <span className="font-mono">.xlsx</span> DOORS workbooks.
+                Single-file Python 3 (&gt;= 3.9) script. Runs Graphify indexing, BM25 function-slice
+                bundle building (<span className="font-mono">build-bundle</span>), and resumable
+                bounded-concurrency batch verification (<span className="font-mono">verify</span>)
+                using only stdlib; add <span className="font-mono">openpyxl</span> for{' '}
+                <span className="font-mono">.xlsx</span> DOORS files.
               </p>
             </div>
           </div>

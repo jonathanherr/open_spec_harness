@@ -9,12 +9,19 @@ import {
   CheckCircle2,
   GitCompare,
   SlidersHorizontal,
+  Search,
+  GitFork,
+  FileCode2,
+  FolderTree,
+  ArrowRight,
 } from 'lucide-react';
 import type {
+  AgentToolStep,
   AlignmentStatus,
   CodeAnchor,
   CodebaseBundle,
   DriftCategory,
+  EscalationTrace,
   LlmConfig,
   ParsedDoorsSpec,
   ProviderInfo,
@@ -27,18 +34,20 @@ interface DriftAnalyzerViewProps {
   codebaseA: CodebaseBundle | null;
   codebaseB: CodebaseBundle | null;
   analyses: Record<string, RequirementAnalysisResult>;
+  liveTraces: Record<string, EscalationTrace>;
   selectedReqId: string;
   onSelectReqId: (reqId: string) => void;
   analyzingReqId: string | null;
-  batchProgress: { current: number; total: number } | null;
+  batchProgress: { current: number; total: number; cachedSkipped: number } | null;
   analysisError: string | null;
   providers: ProviderInfo[];
   llmConfig: LlmConfig;
+  cacheCount: number;
   onProviderChange: (providerId: string) => void;
   onModelChange: (model: string) => void;
   onOpenLlmConfig: () => void;
-  onAnalyzeSingle: (reqId: string) => void;
-  onAnalyzeAll: () => void;
+  onAnalyzeSingle: (reqId: string, force?: boolean) => void;
+  onAnalyzeAll: (force?: boolean) => void;
   onCancelBatch: () => void;
   onJumpToCode: (target: CodeJumpTarget) => void;
   onLoadDemo: () => void;
@@ -74,11 +83,48 @@ export function driftCategoryClass(category: DriftCategory): string {
   }
 }
 
+function formatDurationMs(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+function formatToolCallSignature(step: AgentToolStep): string {
+  const cb = step.codebase || String(step.args?.codebase || '?');
+  if (step.toolName === 'search_symbols') {
+    return `search_symbols(${cb}, "${String(step.args?.query || '')}")`;
+  }
+  if (step.toolName === 'get_graph_neighborhood') {
+    return `get_graph_neighborhood(${cb}, "${String(step.args?.nodeId || '')}")`;
+  }
+  if (step.toolName === 'read_code_slice') {
+    const file = String(step.args?.file || '');
+    const s = step.args?.lineStart ?? '?';
+    const e = step.args?.lineEnd ?? '?';
+    return `read_code_slice(${cb}, "${file}:${s}-${e}")`;
+  }
+  return `list_codebase_files(${cb})`;
+}
+
+function ToolIcon({ toolName }: { toolName: AgentToolStep['toolName'] }) {
+  switch (toolName) {
+    case 'search_symbols':
+      return <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />;
+    case 'get_graph_neighborhood':
+      return <GitFork className="w-3.5 h-3.5 text-blue-600 shrink-0" />;
+    case 'read_code_slice':
+      return <FileCode2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />;
+    case 'list_codebase_files':
+      return <FolderTree className="w-3.5 h-3.5 text-slate-500 shrink-0" />;
+  }
+}
+
 export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
   spec,
   codebaseA,
   codebaseB,
   analyses,
+  liveTraces,
   selectedReqId,
   onSelectReqId,
   analyzingReqId,
@@ -86,6 +132,7 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
   analysisError,
   providers,
   llmConfig,
+  cacheCount,
   onProviderChange,
   onModelChange,
   onOpenLlmConfig,
@@ -111,6 +158,8 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
   }, [verifiableRows, selectedReqId]);
 
   const activeResult = activeRow ? analyses[activeRow.objectId] || null : null;
+  const activeLiveTrace = activeRow ? liveTraces[activeRow.objectId] || null : null;
+  const activeTrace = activeLiveTrace || activeResult?.escalationTrace || null;
   const activeProvider = useMemo(
     () => providers.find((p) => p.id === selectedProviderId) || providers[0] || null,
     [providers, selectedProviderId]
@@ -174,7 +223,9 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
     </div>
   );
 
-  const isRunningSelected = activeRow && analyzingReqId === activeRow.objectId;
+  const isRunningSelected = Boolean(
+    activeRow && (analyzingReqId === activeRow.objectId || liveTraces[activeRow.objectId])
+  );
   const providerReady = activeProvider ? activeProvider.configured : true;
 
   return (
@@ -200,14 +251,15 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 whitespace-nowrap shrink-0"
               >
                 <Square className="w-3.5 h-3.5" />
-                Stop Batch ({batchProgress.current}/{batchProgress.total})
+                Stop Batch ({batchProgress.current}/{batchProgress.total}
+                {batchProgress.cachedSkipped > 0 ? ` · ${batchProgress.cachedSkipped} cached` : ''})
               </button>
             ) : (
               <>
                 <button
                   type="button"
                   disabled={!activeRow || Boolean(analyzingReqId) || !providerReady}
-                  onClick={() => activeRow && onAnalyzeSingle(activeRow.objectId)}
+                  onClick={() => activeRow && onAnalyzeSingle(activeRow.objectId, Boolean(activeResult))}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
                   {isRunningSelected ? (
@@ -215,12 +267,12 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                   ) : (
                     <Play className="w-3.5 h-3.5" />
                   )}
-                  Analyze Selected
+                  {activeResult ? 'Re-run Selected' : 'Analyze Selected'}
                 </button>
                 <button
                   type="button"
                   disabled={Boolean(analyzingReqId) || verifiableRows.length === 0 || !providerReady}
-                  onClick={onAnalyzeAll}
+                  onClick={() => onAnalyzeAll(false)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
                   <Play className="w-3.5 h-3.5" />
@@ -293,11 +345,18 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
               {activeProvider && (
                 activeProvider.configured ? (
                   <span className="font-mono text-slate-600">
-                    {activeProvider.protocol === 'gemini'
-                      ? `Thinking: ${llmConfig.thinkingLevel}`
-                      : `Temp: ${llmConfig.temperature.toFixed(2)}`}{' '}
-                    · {Math.round(llmConfig.maxContextChars / 1000)}k ctx
-                    {llmConfig.customInstructions.trim() ? ' · Custom rules' : ''}
+                    {llmConfig.verificationMode === 'tiered-parallel'
+                      ? 'Hybrid T1→3×Parallel'
+                      : llmConfig.verificationMode === 'strict-parallel'
+                        ? 'Strict 3×Parallel'
+                        : 'Single-shot'}{' '}
+                    ·{' '}
+                    {llmConfig.retrievalMode === 'function-slices'
+                      ? `Slices (${llmConfig.callExpansionHops}-hop)`
+                      : 'Whole files'}{' '}
+                    · {llmConfig.batchConcurrency}x batch
+                    {llmConfig.skipCachedUnchanged && cacheCount > 0 ? ` · ${cacheCount} cached` : ''}
+                    {activeResult?.cachedHit ? ' · Cache Hit' : ''}
                   </span>
                 ) : (
                   <span className="text-amber-700 font-medium">
@@ -348,8 +407,10 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
           <div className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
             {verifiableRows.map((row) => {
               const res = analyses[row.objectId];
+              const rowLive = liveTraces[row.objectId];
+              const rowTrace = rowLive || res?.escalationTrace;
               const isSelected = activeRow?.objectId === row.objectId;
-              const isBusy = analyzingReqId === row.objectId;
+              const isBusy = Boolean(rowLive) || analyzingReqId === row.objectId;
               const worstStatus: AlignmentStatus | undefined = res
                 ? [res.specVsA, res.specVsB, res.aVsB].includes('GAP')
                   ? 'GAP'
@@ -359,6 +420,23 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                       ? 'PARTIAL'
                       : 'ALIGNED'
                 : undefined;
+
+              const liveParallelCount = rowLive?.parallelAgents
+                ? (['agentA', 'agentB', 'scout'] as const).filter(
+                    (id) =>
+                      rowLive.parallelAgents?.[id]?.status === 'done' ||
+                      rowLive.parallelAgents?.[id]?.status === 'skipped'
+                  ).length
+                : 0;
+              const liveStatusLabel = rowLive
+                ? rowLive.stage === 'tier1'
+                  ? 'T1 triage'
+                  : rowLive.stage === 'adjudicating'
+                    ? 'Adjudicating'
+                    : rowLive.parallelAgents
+                      ? `Parallel ${liveParallelCount}/3`
+                      : 'T2 agent'
+                : 'Analyzing';
 
               return (
                 <button
@@ -374,9 +452,9 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                       {row.objectId}
                     </span>
                     {isBusy ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-blue-700 font-medium">
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                        Analyzing
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono text-blue-700 font-medium truncate max-w-[140px]">
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        <span className="truncate">{liveStatusLabel}</span>
                       </span>
                     ) : res ? (
                       <span className={`text-[11px] font-mono ${alignmentLabelClass(worstStatus)}`}>
@@ -392,6 +470,20 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                   <p className="text-xs text-slate-600 line-clamp-2 leading-relaxed">
                     {row.text}
                   </p>
+                  {!isBusy && rowTrace && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] font-mono text-slate-400 tabular-nums">
+                      <span>
+                        {rowTrace.escalated
+                          ? `${rowTrace.mode === 'strict-parallel' ? '3×Parallel' : 'T1→3×Parallel'} · ${rowTrace.tier2?.toolSteps.length ?? 0} tools${rowTrace.tier2?.verdictChanged ? ' · revised' : ''}`
+                          : 'T1 fast path'}
+                      </span>
+                      <span>
+                        {formatDurationMs(
+                          (rowTrace.tier1.durationMs || 0) + (rowTrace.tier2?.durationMs || 0)
+                        )}
+                      </span>
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -440,8 +532,344 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
             </div>
           )}
 
-          {/* Loading Skeleton */}
-          {isRunningSelected && !activeResult && (
+          {/* Live & Persisted Hybrid Parallel Multi-Agent Escalation Visualization */}
+          {activeTrace && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              {/* Header */}
+              <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs">
+                  {activeLiveTrace ? (
+                    <Loader2 className="w-3.5 h-3.5 text-blue-700 animate-spin shrink-0" />
+                  ) : (
+                    <CheckCircle2
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        activeTrace.escalated ? 'text-blue-700' : 'text-emerald-600'
+                      }`}
+                    />
+                  )}
+                  <span className="font-semibold text-slate-900">
+                    {activeTrace.mode === 'strict-parallel'
+                      ? 'Strict Parallel Multi-Agent Pipeline'
+                      : 'Hybrid Multi-Agent Escalation Pipeline'}
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">·</span>
+                  <span className="text-slate-600">
+                    {activeLiveTrace
+                      ? activeTrace.stage === 'tier1'
+                        ? 'Running Tier 1 Fast Triage...'
+                        : activeTrace.stage === 'adjudicating'
+                          ? 'Adjudicator reconciling blinded contracts...'
+                          : 'Fan-out active — 3 specialist agents running in parallel...'
+                      : activeTrace.escalated
+                        ? activeTrace.tier2?.verdictChanged
+                          ? 'Escalated to 3 Parallel Agents (Verdict Revised)'
+                          : 'Escalated to 3 Parallel Agents (Verified)'
+                        : 'Resolved at Tier 1 (Fast Path)'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3 text-xs font-mono text-slate-500 tabular-nums">
+                  {activeTrace.tier2 && activeTrace.escalated && (
+                    <span>
+                      {activeTrace.tier2.toolSteps.length}{' '}
+                      {activeTrace.tier2.toolSteps.length === 1 ? 'tool call' : 'tool calls'}
+                    </span>
+                  )}
+                  {(activeTrace.tier1.durationMs || activeTrace.tier2?.durationMs) && (
+                    <span>
+                      Wall{' '}
+                      {formatDurationMs(
+                        (activeTrace.tier1.durationMs || 0) +
+                          (activeTrace.tier2?.durationMs || 0)
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Row 1: Tier 1 Fast Triage -> Escalation Gate */}
+              <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200">
+                <div
+                  className={`p-4 space-y-1.5 ${
+                    activeTrace.tier1.status === 'running' ? 'bg-blue-50/40' : 'bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-900">
+                      Stage 1 · Tier 1 Fast Triage
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                      {activeTrace.tier1.status === 'running'
+                        ? 'Running'
+                        : activeTrace.tier1.status === 'skipped'
+                          ? 'Skipped'
+                          : formatDurationMs(activeTrace.tier1.durationMs)}
+                    </span>
+                  </div>
+                  <p className="font-mono text-[11px] text-slate-500 truncate">
+                    {activeTrace.tier1.model}
+                  </p>
+                  {activeTrace.tier1.status === 'done' ? (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 text-[11px] font-mono">
+                      <span className="text-slate-500">A:</span>
+                      <span className={alignmentLabelClass(activeTrace.tier1.specVsA)}>
+                        {activeTrace.tier1.specVsA}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-slate-500">B:</span>
+                      <span className={alignmentLabelClass(activeTrace.tier1.specVsB)}>
+                        {activeTrace.tier1.specVsB}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-slate-500">A↔B:</span>
+                      <span className={alignmentLabelClass(activeTrace.tier1.aVsB)}>
+                        {activeTrace.tier1.aVsB}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-slate-500">
+                        Conf {activeTrace.tier1.confidenceA || '?'}/{activeTrace.tier1.confidenceB || '?'}
+                      </span>
+                    </div>
+                  ) : activeTrace.tier1.status === 'skipped' ? (
+                    <p className="text-xs text-slate-500">
+                      Bypassed in Strict Blinded Parallel mode.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-blue-700 flex items-center gap-1.5">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Scanning BM25 function slices &amp; 1-hop graph...
+                    </p>
+                  )}
+                </div>
+
+                <div className="p-4 space-y-1.5 bg-slate-50/40">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-900">Escalation Gate</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  </div>
+                  {activeTrace.tier1.status === 'running' ? (
+                    <p className="text-xs text-slate-500">
+                      Evaluating Tier 1 verdicts &amp; confidence...
+                    </p>
+                  ) : activeTrace.escalated ? (
+                    <div className="space-y-1">
+                      <p className="text-xs font-mono font-semibold text-amber-700">
+                        FAN-OUT → 3 PARALLEL SPECIALISTS + ADJUDICATOR
+                      </p>
+                      <ul className="space-y-0.5 text-[11px] text-slate-600 leading-snug">
+                        {activeTrace.escalationReasons.map((reason, idx) => (
+                          <li key={idx}>• {reason}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <p className="text-xs font-mono font-semibold text-emerald-700">
+                        STOPPED AT TIER 1 (FAST PATH)
+                      </p>
+                      <p className="text-[11px] text-slate-600 leading-snug">
+                        Clean alignment with high/medium confidence — parallel fan-out skipped.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Row 2: 3 Concurrent Parallel Specialist Swimlanes (Agent A || Agent B || Scout) */}
+              {activeTrace.escalated && activeTrace.parallelAgents && (
+                <>
+                  <div className="border-t border-slate-200 px-5 py-2 bg-slate-50/70 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-700">
+                      Stage 2 · Concurrent Specialist Swimlanes (Blinded Extraction + Graph Scout)
+                    </span>
+                    <span className="font-mono text-slate-500">
+                      Parallel execution · Shared tool memo
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 xl:grid-cols-3 divide-y xl:divide-y-0 xl:divide-x divide-slate-200 border-t border-slate-200">
+                    {(['agentA', 'agentB', 'scout'] as const).map((laneId) => {
+                      const lane = activeTrace.parallelAgents![laneId];
+                      if (!lane) return null;
+                      return (
+                        <div
+                          key={laneId}
+                          className={`p-4 flex flex-col gap-2.5 ${
+                            lane.status === 'running' ? 'bg-blue-50/35' : 'bg-white'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                                {lane.status === 'running' ? (
+                                  <Loader2 className="w-3.5 h-3.5 text-blue-700 animate-spin shrink-0" />
+                                ) : lane.status === 'done' ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                ) : lane.status === 'error' ? (
+                                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                ) : null}
+                                <span className="truncate">{lane.label}</span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 mt-0.5">{lane.scope}</p>
+                            </div>
+                            <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                              {lane.status === 'running'
+                                ? `R${lane.roundsUsed}/${lane.maxRounds}`
+                                : lane.status === 'done'
+                                  ? formatDurationMs(lane.durationMs)
+                                  : lane.status === 'error'
+                                    ? 'Error'
+                                    : lane.status === 'skipped'
+                                      ? 'Skipped'
+                                      : 'Pending'}
+                            </span>
+                          </div>
+
+                          <p className="font-mono text-[11px] text-slate-400 truncate">
+                            {lane.model}
+                          </p>
+
+                          {/* Per-lane live tool calls */}
+                          {lane.toolSteps.length > 0 ? (
+                            <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                              {lane.toolSteps.map((step) => (
+                                <div
+                                  key={step.stepIndex}
+                                  className="text-[11px] space-y-0.5 py-1 border-b border-slate-100 last:border-b-0"
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                                      {step.status === 'running' ? (
+                                        <Loader2 className="w-3 h-3 text-blue-700 animate-spin shrink-0" />
+                                      ) : (
+                                        <ToolIcon toolName={step.toolName} />
+                                      )}
+                                      <code className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                                        {formatToolCallSignature(step)}
+                                      </code>
+                                    </span>
+                                    {step.jumpTarget && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onJumpToCode(step.jumpTarget!)}
+                                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-700 hover:text-blue-900 whitespace-nowrap shrink-0"
+                                      >
+                                        Inspect
+                                        <ExternalLink className="w-2.5 h-2.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                  {step.summary && (
+                                    <p className="text-[11px] text-slate-600 pl-4 line-clamp-2">
+                                      {step.summary}
+                                    </p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          ) : lane.status === 'running' ? (
+                            <p className="text-[11px] text-blue-700 pt-1 border-t border-slate-100">
+                              Inspecting workspace &amp; selecting tool...
+                            </p>
+                          ) : null}
+
+                          {lane.summary && (
+                            <p
+                              className={`text-[11px] leading-snug pt-1 border-t border-slate-100 ${
+                                lane.status === 'error' ? 'text-amber-700' : 'text-slate-600'
+                              }`}
+                            >
+                              {lane.summary}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Row 3: Converging Adjudicator Stage */}
+                  {activeTrace.parallelAgents.adjudicator && (
+                    <div
+                      className={`border-t border-slate-200 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                        activeTrace.parallelAgents.adjudicator.status === 'running'
+                          ? 'bg-blue-50/40'
+                          : 'bg-slate-50/40'
+                      }`}
+                    >
+                      <div className="flex items-start sm:items-center gap-2 min-w-0">
+                        {activeTrace.parallelAgents.adjudicator.status === 'running' ? (
+                          <Loader2 className="w-3.5 h-3.5 text-blue-700 animate-spin shrink-0 mt-0.5 sm:mt-0" />
+                        ) : activeTrace.parallelAgents.adjudicator.status === 'done' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+                        ) : (
+                          <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5 sm:mt-0" />
+                        )}
+                        <div className="min-w-0">
+                          <span className="font-semibold text-slate-900">
+                            Stage 3 · Adjudicator
+                          </span>
+                          <span className="text-slate-300 mx-1.5">·</span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {activeTrace.parallelAgents.adjudicator.model}
+                          </span>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {activeTrace.parallelAgents.adjudicator.status === 'running'
+                              ? 'Reconciling blinded Contract A, Contract B, and Scout reports into final 3-way verdict...'
+                              : activeTrace.parallelAgents.adjudicator.status === 'done'
+                                ? `${activeTrace.parallelAgents.adjudicator.summary || 'Reconciled final verdict.'}${activeTrace.tier2?.verdictChanged ? ' (Refined Tier 1 verdict)' : ''}`
+                                : 'Waiting for all 3 parallel specialist lanes to finish...'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                        {activeTrace.parallelAgents.adjudicator.status === 'done'
+                          ? formatDurationMs(activeTrace.parallelAgents.adjudicator.durationMs)
+                          : activeTrace.parallelAgents.adjudicator.status === 'running'
+                            ? 'Synthesizing'
+                            : 'Standby'}
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Legacy single-agent Tier 2 Tool Feed (for previously cached results without parallelAgents) */}
+              {activeTrace.escalated && !activeTrace.parallelAgents && activeTrace.tier2 && (
+                <div className="border-t border-slate-200 divide-y divide-slate-100">
+                  {activeTrace.tier2.toolSteps.map((step) => (
+                    <div
+                      key={step.stepIndex}
+                      className="px-5 py-3 flex items-start justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <ToolIcon toolName={step.toolName} />
+                          <code className="font-mono text-xs font-semibold text-slate-900">
+                            {formatToolCallSignature(step)}
+                          </code>
+                        </div>
+                        {step.summary && <p className="text-xs text-slate-600 pl-5">{step.summary}</p>}
+                      </div>
+                      {step.jumpTarget && (
+                        <button
+                          type="button"
+                          onClick={() => onJumpToCode(step.jumpTarget!)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 shrink-0"
+                        >
+                          Inspect
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Loading Skeleton (Single-shot mode without live trace) */}
+          {isRunningSelected && !activeResult && !activeTrace && (
             <div className="bg-white border border-slate-200 rounded-lg p-8 space-y-4">
               <div className="flex items-center gap-3 text-sm font-medium text-blue-800">
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -464,9 +892,11 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                 {activeRow.objectId} has not been semantically verified yet.
               </p>
               <p className="text-xs text-slate-500 max-w-lg mx-auto">
-                Click Analyze Selected to send this requirement along with line-numbered source
-                files, Graphify call neighborhoods, and @req tag maps from Codebase A and Codebase B
-                to {activeProvider?.name || 'the selected provider'} ({selectedModel}).
+                {llmConfig.verificationMode === 'tiered-parallel'
+                  ? `Click Analyze Selected to run Tier 1 Fast Triage (${llmConfig.triageModel}) and automatically fan out GAP, LOW-confidence, or DRIFT findings to 3 parallel specialists (Blinded A, Blinded B, Graph/Tag Scout) → Adjudicator (${llmConfig.adjudicatorModel}).`
+                  : llmConfig.verificationMode === 'strict-parallel'
+                    ? `Click Analyze Selected to fan out immediately to 3 parallel specialists (Blinded A, Blinded B, Graph/Tag Scout) and reconcile contracts via the Adjudicator (${llmConfig.adjudicatorModel}).`
+                    : `Click Analyze Selected to send this requirement along with line-numbered source files, Graphify call neighborhoods, and @req tag maps from Codebase A and Codebase B to ${activeProvider?.name || 'the selected provider'} (${selectedModel}).`}
               </p>
               <button
                 type="button"

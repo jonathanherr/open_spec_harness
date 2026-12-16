@@ -16,6 +16,8 @@ interface LlmConfigDrawerProps {
   onClose: () => void;
   providers: ProviderInfo[];
   config: LlmConfig;
+  cacheCount: number;
+  onClearCache: () => void;
   onConfigChange: (next: LlmConfig) => void;
   onResetDefaults: () => void;
   onRefreshProviders: () => Promise<void>;
@@ -33,6 +35,8 @@ export const LlmConfigDrawer: React.FC<LlmConfigDrawerProps> = ({
   onClose,
   providers,
   config,
+  cacheCount,
+  onClearCache,
   onConfigChange,
   onResetDefaults,
   onRefreshProviders,
@@ -51,11 +55,28 @@ export const LlmConfigDrawer: React.FC<LlmConfigDrawerProps> = ({
 
   const handleProviderSelect = (providerId: string) => {
     const matched = providers.find((p) => p.id === providerId);
+    const fastModel =
+      providerId === 'gemini'
+        ? 'gemini-3.5-flash-lite'
+        : matched
+          ? matched.presetModels[1] || matched.defaultModel
+          : config.triageModel;
+    const strongModel =
+      providerId === 'gemini'
+        ? 'gemini-4-neon'
+        : matched
+          ? matched.defaultModel
+          : config.adjudicatorModel;
     setTestResult(null);
     onConfigChange({
       ...config,
       providerId,
       model: matched ? matched.defaultModel : config.model,
+      triageModel: fastModel,
+      extractorModel: fastModel,
+      scoutModel: fastModel,
+      escalationModel: strongModel,
+      adjudicatorModel: strongModel,
     });
   };
 
@@ -294,6 +315,268 @@ export const LlmConfigDrawer: React.FC<LlmConfigDrawerProps> = ({
             </section>
           )}
 
+          {/* Hybrid Multi-Agent Escalation (T1 Triage -> Parallel A/B/Scout -> Adjudicator) */}
+          {activeProvider && (
+            <section className="space-y-3.5 pt-4 border-t border-slate-100">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-700">
+                  Multi-Agent Orchestration Mode
+                </h3>
+                <span className="font-mono text-[11px] text-slate-500">
+                  {config.verificationMode === 'tiered-parallel'
+                    ? 'Hybrid'
+                    : config.verificationMode === 'strict-parallel'
+                      ? 'Strict Parallel'
+                      : 'Single-shot'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md">
+                {(
+                  [
+                    { id: 'tiered-parallel', label: 'Hybrid (T1→3×)' },
+                    { id: 'strict-parallel', label: 'Strict Parallel' },
+                    { id: 'single-shot', label: 'Single-Shot' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onConfigChange({
+                        ...config,
+                        verificationMode: opt.id,
+                        tieredEscalationEnabled: opt.id !== 'single-shot',
+                      })
+                    }
+                    className={`py-1.5 px-2 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                      config.verificationMode === opt.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                {config.verificationMode === 'tiered-parallel'
+                  ? 'Runs fast Tier 1 triage first; stops immediately on clean ALIGNED requirements and fans out GAP, LOW-confidence, or DRIFT cases to 3 parallel specialists (Blinded A, Blinded B, Graph/Tag Scout) → Adjudicator.'
+                  : config.verificationMode === 'strict-parallel'
+                    ? 'Skips Tier 1 and immediately runs Blinded Codebase A Agent, Blinded Codebase B Agent, and Graph & Tag Scout in parallel before converging on the Adjudicator.'
+                    : 'Sends a single combined 3-way verification prompt directly to the primary model above.'}
+              </p>
+
+              {config.verificationMode !== 'single-shot' && (
+                <div className="space-y-3 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {config.verificationMode === 'tiered-parallel' && (
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="llm-triage-model"
+                          className="block text-[11px] font-medium text-slate-600"
+                        >
+                          Tier 1 Fast Triage
+                        </label>
+                        {activeProvider.allowCustomModel ? (
+                          <input
+                            id="llm-triage-model"
+                            type="text"
+                            list={`drawer-models-${activeProvider.id}`}
+                            value={config.triageModel}
+                            onChange={(e) =>
+                              onConfigChange({ ...config, triageModel: e.target.value })
+                            }
+                            className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                          />
+                        ) : (
+                          <select
+                            id="llm-triage-model"
+                            value={config.triageModel}
+                            onChange={(e) =>
+                              onConfigChange({ ...config, triageModel: e.target.value })
+                            }
+                            className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                          >
+                            {activeProvider.presetModels.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="llm-extractor-model"
+                        className="block text-[11px] font-medium text-slate-600"
+                      >
+                        Blinded Extractors (A &amp; B)
+                      </label>
+                      {activeProvider.allowCustomModel ? (
+                        <input
+                          id="llm-extractor-model"
+                          type="text"
+                          list={`drawer-models-${activeProvider.id}`}
+                          value={config.extractorModel}
+                          onChange={(e) =>
+                            onConfigChange({ ...config, extractorModel: e.target.value })
+                          }
+                          className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                        />
+                      ) : (
+                        <select
+                          id="llm-extractor-model"
+                          value={config.extractorModel}
+                          onChange={(e) =>
+                            onConfigChange({ ...config, extractorModel: e.target.value })
+                          }
+                          className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                        >
+                          {activeProvider.presetModels.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="llm-scout-model"
+                        className="block text-[11px] font-medium text-slate-600"
+                      >
+                        Graph &amp; Tag Scout
+                      </label>
+                      {activeProvider.allowCustomModel ? (
+                        <input
+                          id="llm-scout-model"
+                          type="text"
+                          list={`drawer-models-${activeProvider.id}`}
+                          value={config.scoutModel}
+                          onChange={(e) =>
+                            onConfigChange({ ...config, scoutModel: e.target.value })
+                          }
+                          className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                        />
+                      ) : (
+                        <select
+                          id="llm-scout-model"
+                          value={config.scoutModel}
+                          onChange={(e) =>
+                            onConfigChange({ ...config, scoutModel: e.target.value })
+                          }
+                          className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                        >
+                          {activeProvider.presetModels.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="llm-adjudicator-model"
+                        className="block text-[11px] font-medium text-slate-600"
+                      >
+                        Adjudicator (Reconciler)
+                      </label>
+                      {activeProvider.allowCustomModel ? (
+                        <input
+                          id="llm-adjudicator-model"
+                          type="text"
+                          list={`drawer-models-${activeProvider.id}`}
+                          value={config.adjudicatorModel}
+                          onChange={(e) =>
+                            onConfigChange({
+                              ...config,
+                              adjudicatorModel: e.target.value,
+                              escalationModel: e.target.value,
+                            })
+                          }
+                          className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                        />
+                      ) : (
+                        <select
+                          id="llm-adjudicator-model"
+                          value={config.adjudicatorModel}
+                          onChange={(e) =>
+                            onConfigChange({
+                              ...config,
+                              adjudicatorModel: e.target.value,
+                              escalationModel: e.target.value,
+                            })
+                          }
+                          className="w-full text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-blue-600"
+                        >
+                          {activeProvider.presetModels.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-600 font-medium">Max Specialist Tool Rounds</span>
+                      <span className="font-mono tabular-nums text-slate-700">
+                        {config.maxAgentRounds} rounds
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-md">
+                      {[2, 3, 4, 6].map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => onConfigChange({ ...config, maxAgentRounds: r })}
+                          className={`py-1 text-xs font-mono font-medium rounded transition-colors ${
+                            config.maxAgentRounds === r
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {r}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {config.verificationMode === 'tiered-parallel' && (
+                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.escalateOnDrift}
+                        onChange={(e) =>
+                          onConfigChange({ ...config, escalateOnDrift: e.target.checked })
+                        }
+                        className="mt-0.5 rounded border-slate-300 text-blue-700"
+                      />
+                      <span>
+                        <strong className="font-medium text-slate-900">
+                          Escalate on DRIFT &amp; PARTIAL
+                        </strong>
+                        <span className="block text-[11px] text-slate-500">
+                          When unchecked, only GAP and LOW-confidence requirements fan out to the
+                          parallel specialists.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Reasoning & Sampling Controls */}
           <section className="space-y-4 pt-4 border-t border-slate-100">
             <h3 className="text-xs font-semibold text-slate-700">
@@ -383,6 +666,77 @@ export const LlmConfigDrawer: React.FC<LlmConfigDrawerProps> = ({
               </select>
             </div>
 
+            {/* Large-Codebase Retrieval & Batch Scaling */}
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1.5">
+                <label htmlFor="llm-retrieval-mode" className="block text-xs font-medium text-slate-600">
+                  Retrieval Strategy
+                </label>
+                <select
+                  id="llm-retrieval-mode"
+                  value={config.retrievalMode}
+                  onChange={(e) =>
+                    onConfigChange({
+                      ...config,
+                      retrievalMode: e.target.value as LlmConfig['retrievalMode'],
+                    })
+                  }
+                  className="w-full text-xs text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-2 focus:outline-none focus:border-blue-600"
+                >
+                  <option value="function-slices">Graphify Function Slices</option>
+                  <option value="whole-files">Whole Source Files</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="llm-call-hops" className="block text-xs font-medium text-slate-600">
+                  Call-Graph Expansion
+                </label>
+                <select
+                  id="llm-call-hops"
+                  value={config.callExpansionHops}
+                  onChange={(e) =>
+                    onConfigChange({
+                      ...config,
+                      callExpansionHops: (Number.parseInt(e.target.value, 10) === 2 ? 2 : 1) as 1 | 2,
+                    })
+                  }
+                  className="w-full text-xs text-slate-900 bg-white border border-slate-300 rounded-md px-2.5 py-2 focus:outline-none focus:border-blue-600"
+                >
+                  <option value={1}>1-hop neighborhood</option>
+                  <option value={2}>2-hop neighborhood</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-600 font-medium">Bounded Batch Concurrency</span>
+                <span className="font-mono tabular-nums text-slate-700">
+                  {config.batchConcurrency} {config.batchConcurrency === 1 ? 'worker' : 'workers'}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-md">
+                {[1, 2, 3, 4].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => onConfigChange({ ...config, batchConcurrency: n })}
+                    className={`py-1 text-xs font-mono font-medium rounded transition-colors ${
+                      config.batchConcurrency === n
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {n}x
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Parallelizes Analyze All with automatic exponential backoff on 429/5xx rate limits.
+              </p>
+            </div>
+
             {/* Context Toggles */}
             <div className="space-y-2.5 pt-1">
               <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
@@ -440,6 +794,42 @@ export const LlmConfigDrawer: React.FC<LlmConfigDrawerProps> = ({
                   </span>
                 </span>
               </label>
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.skipCachedUnchanged}
+                  onChange={(e) =>
+                    onConfigChange({
+                      ...config,
+                      skipCachedUnchanged: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-700"
+                />
+                <span className="flex-1">
+                  <strong className="font-medium text-slate-900">
+                    Skip cached unchanged requirements (FNV-1a hash cache)
+                  </strong>
+                  <span className="block text-[11px] text-slate-500">
+                    Reuses prior verification results whenever the DOORS clause hash, sliced code
+                    hash, and model settings match.
+                  </span>
+                </span>
+              </label>
+
+              <div className="flex items-center justify-between pt-1 pl-6 text-[11px] text-slate-500">
+                <span className="font-mono tabular-nums">
+                  Local hash cache: {cacheCount} verified {cacheCount === 1 ? 'entry' : 'entries'}
+                </span>
+                <button
+                  type="button"
+                  disabled={cacheCount === 0}
+                  onClick={onClearCache}
+                  className="text-blue-700 hover:text-blue-900 font-medium disabled:opacity-40"
+                >
+                  Clear Cache
+                </button>
+              </div>
             </div>
           </section>
 
