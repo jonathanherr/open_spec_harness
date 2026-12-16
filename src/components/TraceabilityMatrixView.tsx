@@ -206,7 +206,7 @@ export const TraceabilityMatrixView: React.FC<TraceabilityMatrixViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Terminal className="w-3.5 h-3.5 text-slate-500" />
-            Offline CLI (.mjs)
+            Offline CLI (.py)
           </button>
           <button
             type="button"

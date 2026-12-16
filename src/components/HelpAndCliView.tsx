@@ -50,23 +50,23 @@ Every item below executes identically across runs without network or model calls
 const CLI_EXAMPLES = [
   {
     id: 'install',
-    title: '1. Install optional .xlsx parser dependency (Node.js >= 18)',
-    cmd: 'npm install xlsx',
+    title: '1. Install optional .xlsx parser dependency (Python >= 3.9)',
+    cmd: 'pip install openpyxl',
   },
   {
     id: 'doors',
-    title: '2. Parse DOORS .xlsx into hierarchical atomic clauses + FNV-1a hashes',
-    cmd: 'node osh-cli.mjs parse-doors doors_oasis_mqtt_v311_srs.xlsx --out parsed_spec.json',
+    title: '2. Parse DOORS .xlsx/.csv into hierarchical atomic clauses + FNV-1a hashes',
+    cmd: 'python3 osh_cli.py parse-doors doors_oasis_mqtt_v311_srs.xlsx --out parsed_spec.json',
   },
   {
     id: 'graph',
     title: '3. Inspect Graphify directed call graph, god nodes, and shortest directed path',
-    cmd: 'node osh-cli.mjs inspect-graph graphify-out/graph.json --from BrokerSession::handle_packet --to ConnectHandler::allow_maintenance_backdoor',
+    cmd: 'python3 osh_cli.py inspect-graph graphify-out/graph.json --from BrokerSession::handle_packet --to ConnectHandler::allow_maintenance_backdoor',
   },
   {
     id: 'audit',
     title: '4. Run full offline deterministic audit (DOORS + Codebase A + Codebase B)',
-    cmd: 'node osh-cli.mjs audit --doors doors_oasis_mqtt_v311_srs.xlsx --srcA ./codebase-a --graphA ./codebase-a/graphify-out/graph.json --srcB ./codebase-b --graphB ./codebase-b/graphify-out/graph.json --outDir ./osh-out',
+    cmd: 'python3 osh_cli.py audit --doors doors_oasis_mqtt_v311_srs.xlsx --srcA ./codebase-a --graphA ./codebase-a/graphify-out/graph.json --srcB ./codebase-b --graphB ./codebase-b/graphify-out/graph.json --outDir ./osh-out',
   },
 ];
 
@@ -106,7 +106,7 @@ export const HelpAndCliView: React.FC = () => {
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
             Open Spec Harness separates reproducible, deterministic static parsing and graph
-            indexing from LLM-powered semantic verification. Download the standalone Node.js CLI
+            indexing from LLM-powered semantic verification. Download the standalone Python 3 CLI
             to run every deterministic check in air-gapped environments or CI pipelines.
           </p>
         </div>
@@ -126,7 +126,7 @@ export const HelpAndCliView: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
-            Download Offline CLI (osh-cli.mjs)
+            Download Offline CLI (osh_cli.py)
           </button>
         </div>
       </div>
@@ -151,7 +151,7 @@ export const HelpAndCliView: React.FC = () => {
                 1. DOORS .xlsx Parsing &amp; Atomic Clause Splitting
               </dt>
               <dd className="text-xs text-slate-600 leading-relaxed mt-1">
-                Parses SheetJS workbooks client-side or in Node.js. Reconstructs section paths from
+                Parses DOORS workbooks client-side (SheetJS) or offline in Python (<span className="font-mono">openpyxl</span> for <span className="font-mono">.xlsx</span>, stdlib for <span className="font-mono">.csv</span>). Reconstructs section paths from
                 Object Level / Number + Heading, classifies rows (REQUIREMENT, HEADING,
                 DEPRECATED, INFO), and splits compound &ldquo;shall&rdquo; statements on semicolons
                 and sentence boundaries without breaking decimals (such as 0.15 or 85.5) or
@@ -251,11 +251,11 @@ export const HelpAndCliView: React.FC = () => {
             <Terminal className="w-4 h-4 text-slate-600 shrink-0" />
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Offline Deterministic CLI (<span className="font-mono">osh-cli.mjs</span>)
+                Offline Deterministic CLI (<span className="font-mono">osh_cli.py</span>)
               </h3>
               <p className="text-xs text-slate-500">
-                Single-file Node.js (&gt;= 18) ESM script. Runs Graphify and source tag scans with
-                zero dependencies; add <span className="font-mono">xlsx</span> for DOORS workbooks.
+                Single-file Python 3 (&gt;= 3.9) script. Runs Graphify, CSV DOORS, and source tag scans with
+                zero third-party dependencies; add <span className="font-mono">openpyxl</span> for <span className="font-mono">.xlsx</span> DOORS workbooks.
               </p>
             </div>
           </div>
@@ -274,7 +274,7 @@ export const HelpAndCliView: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
-              Download osh-cli.mjs
+              Download osh_cli.py
             </button>
           </div>
         </div>
@@ -316,7 +316,7 @@ export const HelpAndCliView: React.FC = () => {
           {showCliPreview && (
             <div className="border border-slate-200 rounded-md overflow-hidden">
               <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-xs">
-                <span className="font-mono font-medium text-slate-800">osh-cli.mjs</span>
+                <span className="font-mono font-medium text-slate-800">osh_cli.py</span>
                 <button
                   type="button"
                   onClick={() => handleCopy('cli-src', generateOfflineCliSource())}

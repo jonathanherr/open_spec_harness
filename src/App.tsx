@@ -461,7 +461,7 @@ export default function App() {
               <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span className="truncate">Download CLI</span>
             </span>
-            <span className="font-mono text-[11px] text-slate-400 shrink-0">osh-cli.mjs</span>
+            <span className="font-mono text-[11px] text-slate-400 shrink-0">osh_cli.py</span>
           </button>
         </div>
 
@@ -566,7 +566,7 @@ export default function App() {
                 className="w-full flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-700 bg-white border border-slate-200"
               >
                 <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span>Download CLI (osh-cli.mjs)</span>
+                <span>Download CLI (osh_cli.py)</span>
               </button>
             </div>
           </div>
