@@ -183,13 +183,17 @@ export function buildCodebaseContextForRequirement(
   bundle: CodebaseBundle,
   reqId: string,
   reqText: string,
-  maxChars = 18000
+  maxChars = 18000,
+  options: { includeGraphContext?: boolean; includeReqTags?: boolean } = {}
 ): {
   label: string;
   reqTagMatches: ReqTagMatch[];
   graphSummary: string;
   filesPayload: Array<{ path: string; numberedContent: string }>;
 } {
+  const includeGraphContext = options.includeGraphContext ?? true;
+  const includeReqTags = options.includeReqTags ?? true;
+
   const tokens = reqText
     .toLowerCase()
     .split(/[^a-z0-9_]+/)
@@ -219,8 +223,10 @@ export function buildCodebaseContextForRequirement(
     usedChars += numbered.length;
   }
 
-  let graphSummary = 'No graph.json loaded.';
-  if (bundle.graph) {
+  let graphSummary = includeGraphContext
+    ? 'No graph.json loaded.'
+    : 'Graphify context omitted by LLM configuration.';
+  if (includeGraphContext && bundle.graph) {
     const nodeLines = bundle.graph.nodes
       .slice(0, 40)
       .map((n) => {
@@ -235,7 +241,7 @@ export function buildCodebaseContextForRequirement(
 
   return {
     label: bundle.label,
-    reqTagMatches: bundle.allReqTags,
+    reqTagMatches: includeReqTags ? bundle.allReqTags : [],
     graphSummary,
     filesPayload,
   };

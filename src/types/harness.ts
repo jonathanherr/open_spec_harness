@@ -210,6 +210,20 @@ export interface ProviderInfo {
   endpointDisplay: string;
 }
 
+export type ThinkingLevelOption = 'low' | 'medium' | 'high';
+
+export interface LlmConfig {
+  providerId: string;
+  model: string;
+  thinkingLevel: ThinkingLevelOption;
+  temperature: number;
+  maxContextChars: number;
+  includeGraphContext: boolean;
+  includeReqTags: boolean;
+  includeDeprecatedInBatch: boolean;
+  customInstructions: string;
+}
+
 export interface OrphanFunctionRecord {
   codebase: 'A' | 'B';
   nodeId: string;

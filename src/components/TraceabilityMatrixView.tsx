@@ -9,12 +9,14 @@ import {
   ShieldAlert,
   Loader2,
   Table2,
+  Terminal,
 } from 'lucide-react';
 import {
   exportAnnotatedDoorsXlsx,
   exportDriftReportMarkdown,
   exportTraceabilityMatrixJson,
 } from '../lib/exporters';
+import { downloadOfflineCliScript } from '../lib/cliGenerator';
 import { alignmentLabelClass, driftCategoryClass } from './DriftAnalyzerView';
 import type {
   CodebaseBundle,
@@ -197,6 +199,14 @@ export const TraceabilityMatrixView: React.FC<TraceabilityMatrixViewProps> = ({
           >
             <FileText className="w-3.5 h-3.5 text-slate-500" />
             drift_report.md
+          </button>
+          <button
+            type="button"
+            onClick={downloadOfflineCliScript}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Terminal className="w-3.5 h-3.5 text-slate-500" />
+            Offline CLI (.mjs)
           </button>
           <button
             type="button"

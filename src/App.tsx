@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -10,6 +10,8 @@ import {
   Menu,
   X,
   BookOpen,
+  SlidersHorizontal,
+  Terminal,
 } from 'lucide-react';
 import { InputsPanel } from './components/InputsPanel';
 import { SpecExplorerView } from './components/SpecExplorerView';
@@ -20,17 +22,48 @@ import {
 import { DriftAnalyzerView } from './components/DriftAnalyzerView';
 import { TraceabilityMatrixView } from './components/TraceabilityMatrixView';
 import { HelpAndCliView } from './components/HelpAndCliView';
+import { LlmConfigDrawer } from './components/LlmConfigDrawer';
 import { createDemoWorkspace, type DemoPresetId } from './lib/demoData';
 import { buildCodebaseContextForRequirement } from './lib/codeScanner';
 import { computeOrphanFunctions } from './lib/exporters';
+import { downloadOfflineCliScript } from './lib/cliGenerator';
 import type {
   CodebaseBundle,
+  LlmConfig,
   OrphanFunctionRecord,
   ParsedDoorsSpec,
   ProviderInfo,
   RequirementAnalysisResult,
   WorkspaceTab,
 } from './types/harness';
+
+const LLM_CONFIG_STORAGE_KEY = 'open-spec-harness:llm-config:v1';
+
+const DEFAULT_LLM_CONFIG: LlmConfig = {
+  providerId: 'gemini',
+  model: 'gemini-4-hydrogen',
+  thinkingLevel: 'high',
+  temperature: 0.0,
+  maxContextChars: 18000,
+  includeGraphContext: true,
+  includeReqTags: true,
+  includeDeprecatedInBatch: true,
+  customInstructions: '',
+};
+
+function loadInitialLlmConfig(): LlmConfig {
+  try {
+    const raw = localStorage.getItem(LLM_CONFIG_STORAGE_KEY);
+    if (!raw) return DEFAULT_LLM_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<LlmConfig>;
+    return {
+      ...DEFAULT_LLM_CONFIG,
+      ...parsed,
+    };
+  } catch {
+    return DEFAULT_LLM_CONFIG;
+  }
+}
 
 const NAV_ITEMS: Array<{
   id: WorkspaceTab;
@@ -49,14 +82,14 @@ const NAV_ITEMS: Array<{
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('inputs');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [llmDrawerOpen, setLlmDrawerOpen] = useState(false);
 
   const [spec, setSpec] = useState<ParsedDoorsSpec | null>(null);
   const [codebaseA, setCodebaseA] = useState<CodebaseBundle | null>(null);
   const [codebaseB, setCodebaseB] = useState<CodebaseBundle | null>(null);
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini');
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-4-hydrogen');
+  const [llmConfig, setLlmConfig] = useState<LlmConfig>(loadInitialLlmConfig);
 
   const [analyses, setAnalyses] = useState<Record<string, RequirementAnalysisResult>>({});
   const [orphanAssessments, setOrphanAssessments] = useState<
@@ -76,40 +109,68 @@ export default function App() {
 
   const cancelBatchRef = useRef(false);
 
+  // Persist LLM config in localStorage
   useEffect(() => {
-    let active = true;
-    fetch('/api/providers')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!active || !Array.isArray(data?.providers)) return;
-        const list = data.providers as ProviderInfo[];
-        setProviders(list);
+    try {
+      localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(llmConfig));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [llmConfig]);
+
+  const fetchProviders = useCallback(async () => {
+    try {
+      const r = await fetch('/api/providers');
+      const data = await r.json();
+      if (!Array.isArray(data?.providers)) return;
+      const list = data.providers as ProviderInfo[];
+      setProviders(list);
+      setLlmConfig((prev) => {
+        const existing = list.find((p) => p.id === prev.providerId);
+        if (existing) return prev;
         const preferred = list.find((p) => p.configured) || list[0];
-        if (preferred) {
-          setSelectedProviderId(preferred.id);
-          setSelectedModel(preferred.defaultModel);
-        }
-      })
-      .catch(() => {
-        // Fallback default if server is still restarting
+        if (!preferred) return prev;
+        return {
+          ...prev,
+          providerId: preferred.id,
+          model: preferred.defaultModel,
+        };
       });
-    return () => {
-      active = false;
-    };
+    } catch {
+      // Fallback defaults retained if server is still restarting
+    }
   }, []);
 
+  useEffect(() => {
+    fetchProviders();
+  }, [fetchProviders]);
+
   const handleProviderChange = (providerId: string) => {
-    setSelectedProviderId(providerId);
     const matched = providers.find((p) => p.id === providerId);
-    if (matched) {
-      setSelectedModel(matched.defaultModel);
-    }
+    setLlmConfig((prev) => ({
+      ...prev,
+      providerId,
+      model: matched ? matched.defaultModel : prev.model,
+    }));
     setAnalysisError(null);
   };
 
+  const handleModelChange = (model: string) => {
+    setLlmConfig((prev) => ({ ...prev, model }));
+  };
+
+  const handleResetLlmDefaults = () => {
+    const preferred = providers.find((p) => p.configured) || providers[0];
+    setLlmConfig({
+      ...DEFAULT_LLM_CONFIG,
+      providerId: preferred?.id || DEFAULT_LLM_CONFIG.providerId,
+      model: preferred?.defaultModel || DEFAULT_LLM_CONFIG.model,
+    });
+  };
+
   const activeProvider = useMemo(
-    () => providers.find((p) => p.id === selectedProviderId) || null,
-    [providers, selectedProviderId]
+    () => providers.find((p) => p.id === llmConfig.providerId) || null,
+    [providers, llmConfig.providerId]
   );
 
   const orphans = useMemo(
@@ -151,19 +212,38 @@ export default function App() {
     setAnalysisError(null);
 
     try {
+      const ctxOptions = {
+        includeGraphContext: llmConfig.includeGraphContext,
+        includeReqTags: llmConfig.includeReqTags,
+      };
       const ctxA = codebaseA
-        ? buildCodebaseContextForRequirement(codebaseA, row.objectId, row.text)
+        ? buildCodebaseContextForRequirement(
+            codebaseA,
+            row.objectId,
+            row.text,
+            llmConfig.maxContextChars,
+            ctxOptions
+          )
         : null;
       const ctxB = codebaseB
-        ? buildCodebaseContextForRequirement(codebaseB, row.objectId, row.text)
+        ? buildCodebaseContextForRequirement(
+            codebaseB,
+            row.objectId,
+            row.text,
+            llmConfig.maxContextChars,
+            ctxOptions
+          )
         : null;
 
       const response = await fetch('/api/analyze-requirement', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          providerId: selectedProviderId,
-          model: selectedModel,
+          providerId: llmConfig.providerId,
+          model: llmConfig.model,
+          thinkingLevel: llmConfig.thinkingLevel,
+          temperature: llmConfig.temperature,
+          customInstructions: llmConfig.customInstructions,
           requirement: {
             objectId: row.objectId,
             kind: row.kind,
@@ -198,7 +278,9 @@ export default function App() {
   const handleAnalyzeAll = async () => {
     if (!spec) return;
     const targets = spec.rows.filter(
-      (r) => r.kind === 'REQUIREMENT' || r.kind === 'DEPRECATED'
+      (r) =>
+        r.kind === 'REQUIREMENT' ||
+        (llmConfig.includeDeprecatedInBatch && r.kind === 'DEPRECATED')
     );
     if (targets.length === 0) return;
 
@@ -260,8 +342,11 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          providerId: selectedProviderId,
-          model: selectedModel,
+          providerId: llmConfig.providerId,
+          model: llmConfig.model,
+          thinkingLevel: llmConfig.thinkingLevel,
+          temperature: llmConfig.temperature,
+          customInstructions: llmConfig.customInstructions,
           specSummary,
           orphans: orphanPayload,
         }),
@@ -308,8 +393,8 @@ export default function App() {
     0
   );
   const activeProviderLabel = activeProvider
-    ? `${activeProvider.name} (${selectedModel})`
-    : selectedModel;
+    ? `${activeProvider.name} (${llmConfig.model})`
+    : llmConfig.model;
 
   return (
     <div className="min-h-screen flex bg-[#f8fafc] text-slate-900">
@@ -348,6 +433,38 @@ export default function App() {
           })}
         </nav>
 
+        {/* Quick Tools: LLM Config & Offline CLI Download */}
+        <div className="px-3 py-3 border-t border-slate-200 space-y-1.5">
+          <button
+            type="button"
+            onClick={() => setLlmDrawerOpen(true)}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 hover:border-slate-300 hover:bg-slate-100 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+              <span className="truncate">LLM Config</span>
+            </span>
+            <span
+              className="font-mono text-[11px] text-slate-500 truncate max-w-[92px]"
+              title={activeProviderLabel}
+            >
+              {activeProvider?.name || 'Gemini'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={downloadOfflineCliScript}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-50 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span className="truncate">Download CLI</span>
+            </span>
+            <span className="font-mono text-[11px] text-slate-400 shrink-0">osh-cli.mjs</span>
+          </button>
+        </div>
+
         {/* Quiet Dataset Summary */}
         <div className="p-4 border-t border-slate-200 space-y-2 text-xs">
           <p className="font-medium text-slate-500">Loaded Workspace</p>
@@ -374,12 +491,6 @@ export default function App() {
               <span>Verified / Findings</span>
               <span className="font-mono tabular-nums font-medium text-slate-900">
                 {Object.keys(analyses).length} / {totalDriftFindings}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
-              <span>Engine</span>
-              <span className="font-mono text-slate-800 truncate" title={activeProviderLabel}>
-                {activeProvider?.name || 'Gemini'}
               </span>
             </div>
           </div>
@@ -410,7 +521,7 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="p-3 space-y-1">
+            <nav className="flex-1 p-3 space-y-1">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -434,6 +545,30 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-3 border-t border-slate-200 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setLlmDrawerOpen(true);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                <span>LLM Config ({activeProvider?.name || 'Gemini'})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  downloadOfflineCliScript();
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-700 bg-white border border-slate-200"
+              >
+                <Terminal className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <span>Download CLI (osh-cli.mjs)</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -543,10 +678,10 @@ export default function App() {
               batchProgress={batchProgress}
               analysisError={analysisError}
               providers={providers}
-              selectedProviderId={selectedProviderId}
-              selectedModel={selectedModel}
+              llmConfig={llmConfig}
               onProviderChange={handleProviderChange}
-              onModelChange={setSelectedModel}
+              onModelChange={handleModelChange}
+              onOpenLlmConfig={() => setLlmDrawerOpen(true)}
               onAnalyzeSingle={runRequirementAnalysis}
               onAnalyzeAll={handleAnalyzeAll}
               onCancelBatch={() => {
@@ -577,6 +712,17 @@ export default function App() {
           {activeTab === 'help' && <HelpAndCliView />}
         </main>
       </div>
+
+      {/* Global Slide-Over LLM Configuration Drawer */}
+      <LlmConfigDrawer
+        open={llmDrawerOpen}
+        onClose={() => setLlmDrawerOpen(false)}
+        providers={providers}
+        config={llmConfig}
+        onConfigChange={setLlmConfig}
+        onResetDefaults={handleResetLlmDefaults}
+        onRefreshProviders={fetchProviders}
+      />
     </div>
   );
 }

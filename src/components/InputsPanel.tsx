@@ -9,10 +9,12 @@ import {
   ArrowRight,
   AlertCircle,
   Check,
+  Terminal,
 } from 'lucide-react';
 import { buildDoorsWorkbookBlob, parseDoorsWorkbookFile } from '../lib/doorsParser';
 import { buildDirectionSafeGraphIndex } from '../lib/graphifyLoader';
 import { buildCodebaseBundle } from '../lib/codeScanner';
+import { downloadOfflineCliScript } from '../lib/cliGenerator';
 import type { DemoPresetId } from '../lib/demoData';
 import type {
   CodebaseBundle,
@@ -477,7 +479,15 @@ export const InputsPanel: React.FC<InputsPanelProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={downloadOfflineCliScript}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Terminal className="w-3.5 h-3.5 text-slate-500" />
+            Download Offline CLI
+          </button>
           <button
             type="button"
             disabled={!spec}

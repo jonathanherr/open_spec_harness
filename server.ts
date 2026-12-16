@@ -245,8 +245,19 @@ async function runOpenAiCompatibleJsonCall(params: {
   prompt: string;
   schemaName: string;
   schema: Record<string, unknown>;
+  temperature?: number;
 }): Promise<unknown> {
-  const { spec, baseUrl, apiKey, model, systemInstruction, prompt, schemaName, schema } = params;
+  const {
+    spec,
+    baseUrl,
+    apiKey,
+    model,
+    systemInstruction,
+    prompt,
+    schemaName,
+    schema,
+    temperature,
+  } = params;
   const endpoint = baseUrl.endsWith('/chat/completions')
     ? baseUrl
     : `${baseUrl}/chat/completions`;
@@ -263,6 +274,7 @@ async function runOpenAiCompatibleJsonCall(params: {
   }
 
   const schemaSystemPrompt = `${systemInstruction}\n\nYou MUST respond with a single valid JSON object strictly conforming to this JSON Schema (no prose outside JSON):\n${JSON.stringify(schema)}`;
+  const isReasoningModel = /^(?:o1|o3|o4)|reasoner|deepseek-r1/i.test(model);
 
   const callEndpoint = async (useJsonSchemaFormat: boolean) => {
     const body: Record<string, unknown> = {
@@ -282,6 +294,10 @@ async function runOpenAiCompatibleJsonCall(params: {
           }
         : { type: 'json_object' },
     };
+
+    if (!isReasoningModel && typeof temperature === 'number' && Number.isFinite(temperature)) {
+      body.temperature = Math.min(1, Math.max(0, temperature));
+    }
 
     return fetch(endpoint, {
       method: 'POST',
@@ -326,9 +342,13 @@ async function runOpenAiCompatibleJsonCall(params: {
   return extractJsonObject(rawText);
 }
 
+const ALLOWED_THINKING_LEVELS = new Set(['low', 'medium', 'high']);
+
 async function runStructuredVerification(params: {
   providerId?: string;
   model?: string;
+  thinkingLevel?: string;
+  temperature?: number;
   systemInstruction: string;
   prompt: string;
   schemaName: string;
@@ -372,7 +392,13 @@ async function runStructuredVerification(params: {
 
   if (spec.protocol === 'gemini') {
     const ai = getGeminiClient();
-    const interaction = await ai.interactions.create({
+    const safeThinkingLevel =
+      typeof params.thinkingLevel === 'string' &&
+      ALLOWED_THINKING_LEVELS.has(params.thinkingLevel.toLowerCase())
+        ? (params.thinkingLevel.toLowerCase() as 'low' | 'medium' | 'high')
+        : undefined;
+
+    const interactionParams: Record<string, unknown> = {
       model: requestedModel,
       system_instruction: params.systemInstruction,
       input: params.prompt,
@@ -382,7 +408,15 @@ async function runStructuredVerification(params: {
         mime_type: 'application/json',
         schema: params.schema,
       },
-    });
+    };
+
+    if (safeThinkingLevel && requestedModel.startsWith('gemini-4')) {
+      interactionParams.generation_config = {
+        thinking_level: safeThinkingLevel,
+      };
+    }
+
+    const interaction = await ai.interactions.create(interactionParams as any);
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -410,6 +444,7 @@ async function runStructuredVerification(params: {
     prompt: params.prompt,
     schemaName: params.schemaName,
     schema: params.schema,
+    temperature: params.temperature,
   });
 
   return {
@@ -567,9 +602,53 @@ async function startServer() {
     res.json({ providers });
   });
 
+  app.post('/api/providers/test', async (req, res) => {
+    const started = Date.now();
+    try {
+      const { providerId, model, thinkingLevel, temperature } = req.body || {};
+      const { provider, model: usedModel } = await runStructuredVerification({
+        providerId,
+        model,
+        thinkingLevel: thinkingLevel || 'low',
+        temperature,
+        systemInstruction: 'Return JSON confirming readiness.',
+        prompt: 'Respond with {"status":"ok"}.',
+        schemaName: 'provider_health_ping',
+        schema: {
+          type: 'object',
+          properties: {
+            status: { type: 'string' },
+          },
+          required: ['status'],
+        },
+      });
+      return res.json({
+        ok: true,
+        provider,
+        model: usedModel,
+        latencyMs: Date.now() - started,
+      });
+    } catch (err: any) {
+      const status = err?.status || err?.statusCode || 500;
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        ok: false,
+        error: err?.message || 'Connection test failed.',
+      });
+    }
+  });
+
   app.post('/api/analyze-requirement', async (req, res) => {
     try {
-      const { requirement, codebaseA, codebaseB, providerId, model } = req.body || {};
+      const {
+        requirement,
+        codebaseA,
+        codebaseB,
+        providerId,
+        model,
+        thinkingLevel,
+        temperature,
+        customInstructions,
+      } = req.body || {};
       if (!requirement || !requirement.objectId) {
         return res.status(400).json({ error: 'Missing requirement payload.' });
       }
@@ -643,11 +722,19 @@ ${formatCodebasePrompt('CODEBASE B', codebaseB)}
    - GAP: Requirement is missing / unimplemented.
 5. Keep quotes concise (1-4 exact lines copied verbatim from the provided source, without the line number prefix).`;
 
+      const extraRules =
+        typeof customInstructions === 'string' && customInstructions.trim().length > 0
+          ? `\n\nADDITIONAL DOMAIN VERIFICATION RULES:\n${customInstructions.trim().slice(0, 1500)}`
+          : '';
+
       const { provider, model: usedModel, result } = await runStructuredVerification({
         providerId,
         model,
+        thinkingLevel,
+        temperature,
         systemInstruction:
-          'You are a safety-critical systems verification engineer performing DOORS requirement-to-codebase 3-way semantic traceability and drift detection. Be strictly factual, cite exact file paths and 1-indexed line numbers from the provided sources, and never invent symbols or line numbers.',
+          'You are a safety-critical systems verification engineer performing DOORS requirement-to-codebase 3-way semantic traceability and drift detection. Be strictly factual, cite exact file paths and 1-indexed line numbers from the provided sources, and never invent symbols or line numbers.' +
+          extraRules,
         prompt,
         schemaName: 'three_way_drift_analysis',
         schema: DRIFT_ANALYSIS_RESPONSE_SCHEMA,
@@ -674,7 +761,15 @@ ${formatCodebasePrompt('CODEBASE B', codebaseB)}
 
   app.post('/api/analyze-orphans', async (req, res) => {
     try {
-      const { specSummary, orphans, providerId, model } = req.body || {};
+      const {
+        specSummary,
+        orphans,
+        providerId,
+        model,
+        thinkingLevel,
+        temperature,
+        customInstructions,
+      } = req.body || {};
       if (!Array.isArray(orphans) || orphans.length === 0) {
         return res.json({ assessments: [] });
       }
@@ -696,11 +791,19 @@ ${orphanBlock}
 
 Return an assessment for every orphan function listed above.`;
 
+      const extraRules =
+        typeof customInstructions === 'string' && customInstructions.trim().length > 0
+          ? `\n\nADDITIONAL DOMAIN VERIFICATION RULES:\n${customInstructions.trim().slice(0, 1500)}`
+          : '';
+
       const { provider, model: usedModel, result } = await runStructuredVerification({
         providerId,
         model,
+        thinkingLevel,
+        temperature,
         systemInstruction:
-          'You are a safety-critical verification auditor reviewing unmapped functions for undocumented PHANTOM_BEHAVIOR. Anchor findings to exact file paths and 1-indexed line numbers.',
+          'You are a safety-critical verification auditor reviewing unmapped functions for undocumented PHANTOM_BEHAVIOR. Anchor findings to exact file paths and 1-indexed line numbers.' +
+          extraRules,
         prompt,
         schemaName: 'orphan_phantom_audit',
         schema: ORPHAN_AUDIT_RESPONSE_SCHEMA,

@@ -8,12 +8,14 @@ import {
   Loader2,
   CheckCircle2,
   GitCompare,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
   AlignmentStatus,
   CodeAnchor,
   CodebaseBundle,
   DriftCategory,
+  LlmConfig,
   ParsedDoorsSpec,
   ProviderInfo,
   RequirementAnalysisResult,
@@ -31,10 +33,10 @@ interface DriftAnalyzerViewProps {
   batchProgress: { current: number; total: number } | null;
   analysisError: string | null;
   providers: ProviderInfo[];
-  selectedProviderId: string;
-  selectedModel: string;
+  llmConfig: LlmConfig;
   onProviderChange: (providerId: string) => void;
   onModelChange: (model: string) => void;
+  onOpenLlmConfig: () => void;
   onAnalyzeSingle: (reqId: string) => void;
   onAnalyzeAll: () => void;
   onCancelBatch: () => void;
@@ -83,16 +85,18 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
   batchProgress,
   analysisError,
   providers,
-  selectedProviderId,
-  selectedModel,
+  llmConfig,
   onProviderChange,
   onModelChange,
+  onOpenLlmConfig,
   onAnalyzeSingle,
   onAnalyzeAll,
   onCancelBatch,
   onJumpToCode,
   onLoadDemo,
 }) => {
+  const selectedProviderId = llmConfig.providerId;
+  const selectedModel = llmConfig.model;
   const verifiableRows = useMemo(() => {
     if (!spec) return [];
     return spec.rows.filter((r) => r.kind === 'REQUIREMENT' || r.kind === 'DEPRECATED');
@@ -285,13 +289,15 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
               )}
             </div>
 
-            {activeProvider && (
-              <div className="text-xs text-slate-500">
-                {activeProvider.configured ? (
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+              {activeProvider && (
+                activeProvider.configured ? (
                   <span className="font-mono text-slate-600">
-                    {activeProvider.protocol === 'openai-compatible'
-                      ? `OpenAI-compatible · ${activeProvider.endpointDisplay}`
-                      : activeProvider.endpointDisplay}
+                    {activeProvider.protocol === 'gemini'
+                      ? `Thinking: ${llmConfig.thinkingLevel}`
+                      : `Temp: ${llmConfig.temperature.toFixed(2)}`}{' '}
+                    · {Math.round(llmConfig.maxContextChars / 1000)}k ctx
+                    {llmConfig.customInstructions.trim() ? ' · Custom rules' : ''}
                   </span>
                 ) : (
                   <span className="text-amber-700 font-medium">
@@ -301,11 +307,20 @@ export const DriftAnalyzerView: React.FC<DriftAnalyzerViewProps> = ({
                         {' '}and <span className="font-mono">{activeProvider.optionalUrlEnvVar}</span>
                       </>
                     ) : null}{' '}
-                    in Settings &gt; Secrets to enable {activeProvider.name}.
+                    in Settings &gt; Secrets
                   </span>
-                )}
-              </div>
-            )}
+                )
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenLlmConfig}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+                LLM Config
+              </button>
+            </div>
           </div>
         )}
       </div>
