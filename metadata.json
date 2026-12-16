@@ -1,0 +1,6 @@
+{
+  "name": "Open Spec Harness",
+  "description": "3-way requirement-to-codebase traceability and semantic drift detection workbench for DOORS specifications and Graphify call graphs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
